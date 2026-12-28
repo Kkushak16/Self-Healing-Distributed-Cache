@@ -12,7 +12,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 /// Goes up when any message changes. Nodes with different versions do not talk to each other.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// The largest message is a batch of changes, about 2 MiB.
 const MAX_FRAME: usize = 8 << 20;
 

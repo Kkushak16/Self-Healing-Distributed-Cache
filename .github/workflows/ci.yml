@@ -49,4 +49,5 @@ jobs:
       - run: npx quint run model/lease.qnt --main=safe --invariant=onePrimary --max-steps=40 --max-samples=100000
       # The check must be able to fail, and the shard must be able to move.
       - run: npx quint run model/lease.qnt --main=hasty --invariant=onePrimary --max-steps=40 --max-samples=100000 | tee out; grep -q violation out
+      - run: npx quint run model/lease.qnt --main=careless --invariant=onePrimary --max-steps=40 --max-samples=1000000 | tee out; grep -q violation out
       - run: npx quint run model/lease.qnt --main=safe --no-invariant --observation=moved --max-steps=40 --max-samples=100000

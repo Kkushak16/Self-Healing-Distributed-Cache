@@ -4,7 +4,7 @@ use crate::clock::mono;
 use crate::peer::{self, Link, Reply, Request, VERSION};
 use crate::raft::{self, Proposal, Raft, Store, VOTERS};
 use cache_core::cache::Cache;
-use cache_core::control::{Answer, Grant, Leader, RENEW_MS, Renew};
+use cache_core::control::{Answer, Grant, HURRY_MS, Leader, RENEW_MS, Renew};
 use cache_core::map::{Nodes, PEER_PORT_OFFSET};
 use cache_core::swim::{Message, Swim};
 use openraft::async_runtime::WatchReceiver;
@@ -124,10 +124,13 @@ async fn serve_peer(
 
 /// Keeps asking one voter for a lease. Only the leader grants it.
 async fn renew(cache: Arc<Cache>, swim: Arc<Mutex<Swim>>, mut link: Link) {
-    let mut timer = interval(ms(RENEW_MS));
-    timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut last = 0;
     loop {
-        timer.tick().await;
+        // Short sleeps, because a new map can make the next request urgent.
+        while mono() < last + cache.renew_delay() {
+            sleep(ms(HURRY_MS / 2)).await;
+        }
+        last = mono();
         let failed = swim.lock().expect("a panic stops the node").failed();
         let request = Request::Renew(cache.renewal(mono(), failed));
         if let Ok(Reply::Grant(Some(grant))) = link.call(&request, ms(RENEW_MS)).await {

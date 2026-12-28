@@ -8,7 +8,7 @@
 //! - While a new map is being committed, nobody gets a lease, because the reply would carry a map
 //!   that is about to be replaced.
 
-use crate::map::{Replica, ShardMap};
+use crate::map::{Assignment, Replica, ShardMap};
 use crate::slot::SHARDS;
 use serde::{Deserialize, Serialize};
 
@@ -18,10 +18,14 @@ pub const LEASE_MS: u64 = 2_000;
 /// clocks that drift by up to 4.7% each.
 pub const WAIT_MS: u64 = 2_200;
 pub const RENEW_MS: u64 = 500;
+/// Replaces `RENEW_MS` while a shard moves.
+pub const HURRY_MS: u64 = 50;
 /// A replica that has not confirmed a write for this long may not be promoted.
 pub const LAG_MS: u64 = 1_000;
 /// How long a new cluster waits for all its nodes before it gives out the shards.
 const FIRST_PLACEMENT_MS: u64 = 10_000;
+/// Shards are moved to balance the nodes only while fewer than this many lack a ready replica.
+const MAX_MOVES: usize = 4;
 
 /// A node asks for a lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,8 +47,19 @@ pub struct ReplicaReport {
     pub shard: usize,
     pub epoch: u32,
     pub since: u64,
-    /// Whether the replica has confirmed every write older than `LAG_MS`.
-    pub ready: bool,
+    pub state: ReplicaState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReplicaState {
+    /// It lacks writes older than `LAG_MS`, but it is catching up.
+    Behind,
+    /// It has confirmed every write older than `LAG_MS`.
+    Ready,
+    /// The shard is moving: the primary has stopped, and the replica has everything.
+    Drained,
+    /// It cannot catch up. It has to start again.
+    Lost,
 }
 
 /// The leader's answer. The node may serve until `sent + LEASE_MS` on its own clock.
@@ -139,12 +154,29 @@ impl Leader {
                 continue;
             };
             let same = shard.primary == Some(node) && shard.epoch == report.epoch;
-            if let Some(replica) = &mut shard.replica
-                && same
-                && replica.since == report.since
-            {
-                // A delayed request must not undo a newer "not ready", which changed the version.
-                replica.ready = report.ready && (replica.ready || request.version == map.version);
+            let Some(replica) = &mut shard.replica else {
+                continue;
+            };
+            if !same || replica.since != report.since {
+                continue;
+            }
+            // A delayed request must not undo a newer "behind", which changed the version, or end a
+            // move for which the primary has not stopped yet.
+            let current = request.version == map.version;
+            match report.state {
+                ReplicaState::Drained if shard.moving && current => {
+                    shard.primary = Some(replica.node);
+                    shard.epoch += 1;
+                    shard.moving = false;
+                    *replica = Replica {
+                        node,
+                        since: map.version + 1,
+                        ready: false,
+                    };
+                }
+                ReplicaState::Ready | ReplicaState::Drained => replica.ready |= current,
+                ReplicaState::Behind => (replica.ready, shard.moving) = (false, false),
+                ReplicaState::Lost => (shard.replica, shard.moving) = (None, false),
             }
         }
         if next != *map {
@@ -207,8 +239,12 @@ impl Leader {
                     shard.epoch += 1;
                 }
             }
+            shard.moving &= shard.primary.is_some() && shard.replica.is_some();
         }
         self.place(&mut next, now);
+        if next == *map {
+            balance(&mut next);
+        }
         if next == *map {
             return None;
         }
@@ -286,6 +322,65 @@ impl Leader {
                 });
             }
         }
+    }
+}
+
+/// Starts one move, if a node has at least two shards more than another. A copy moves first, by
+/// choosing another replica. Later that replica can take over from the primary.
+// shortcut: until the new replica is ready, the shard has one copy; let a shard have two replicas
+// if a crash in that time is seen to lose data that matters.
+fn balance(next: &mut ShardMap) {
+    let settled = |shard: &Assignment| !shard.moving && shard.replica.is_some_and(|r| r.ready);
+    if next.shards.iter().filter(|shard| !settled(shard)).count() >= MAX_MOVES {
+        return;
+    }
+    let nodes = next.runs.len();
+    let (mut primaries, mut copies) = (vec![0_i32; nodes], vec![0_i32; nodes]);
+    let mut pairs = vec![vec![0_i32; nodes]; nodes];
+    let mut settled_shards = Vec::new();
+    for (i, shard) in next.shards.iter().enumerate() {
+        if let Some(primary) = shard.primary {
+            copies[primary] += 1;
+            // Counts a moving shard where it is going. Otherwise too many would follow it.
+            let target = shard.replica.filter(|_| shard.moving);
+            primaries[target.map_or(primary, |replica| replica.node)] += 1;
+            if let Some(replica) = shard.replica {
+                copies[replica.node] += 1;
+                pairs[primary][replica.node] += 1;
+                if settled(shard) {
+                    settled_shards.push((i, primary, replica.node));
+                }
+            }
+        }
+    }
+    let live: Vec<usize> = (0..nodes).filter(|&n| next.runs[n] != 0).collect();
+    let targets = |&(i, primary, from): &(usize, usize, usize)| {
+        let others = live.iter().filter(move |&&to| to != primary && to != from);
+        others.map(move |&to| (i, primary, from, to))
+    };
+    let best = settled_shards
+        .iter()
+        .flat_map(targets)
+        .filter(|&(_, _, from, to)| copies[from] - copies[to] >= 2)
+        .max_by_key(|&(_, primary, from, to)| {
+            // Among equals, keep the replicas of each node spread over the others.
+            let spread = pairs[primary][from] - pairs[primary][to];
+            (copies[from] - copies[to], spread)
+        });
+    if let Some((i, _, _, node)) = best {
+        next.shards[i].replica = Some(Replica {
+            node,
+            since: next.version + 1,
+            ready: false,
+        });
+        return;
+    }
+    let best = settled_shards
+        .iter()
+        .map(|&(i, primary, replica)| (primaries[primary] - primaries[replica], i))
+        .max();
+    if let Some((2.., i)) = best {
+        next.shards[i].moving = true;
     }
 }
 
@@ -390,7 +485,7 @@ mod tests {
             shard: 0,
             epoch: 1,
             since: 1,
-            ready: true,
+            state: ReplicaState::Ready,
         }];
         let Answer::Propose(ready) = leader.renew(&map, 1, &request) else {
             panic!("the replica becomes ready");
@@ -398,7 +493,7 @@ mod tests {
         leader.finished(1);
         assert!(ready.shards[0].replica.unwrap().ready);
         let late = request.clone();
-        (request.version, request.replicas[0].ready) = (ready.version, false);
+        (request.version, request.replicas[0].state) = (ready.version, ReplicaState::Behind);
         let Answer::Propose(behind) = leader.renew(&ready, 2, &request) else {
             panic!("the replica stops being ready");
         };
@@ -438,5 +533,97 @@ mod tests {
             leader.renew(&map, 2, &accuse(node, &failed));
         }
         assert!(granted(&mut leader, &map, 3, &accuse(0, &[1, 2])));
+    }
+
+    #[test]
+    fn a_shard_moves_only_when_its_primary_has_stopped() {
+        let (mut leader, mut map) = placed(3);
+        map.shards[0].replica.as_mut().unwrap().ready = true;
+        let old = map.shards[0].clone();
+        let mut request = renew(0, &map);
+        request.replicas = vec![ReplicaReport {
+            shard: 0,
+            epoch: 1,
+            since: 1,
+            state: ReplicaState::Drained,
+        }];
+        assert!(granted(&mut leader, &map, 1, &request), "nothing moves");
+        map.version += 1;
+        map.shards[0].moving = true;
+        assert!(granted(&mut leader, &map, 1, &request), "from an old move");
+        request.version = map.version;
+        let Answer::Propose(next) = leader.renew(&map, 1, &request) else {
+            panic!("the replica takes over");
+        };
+        let shard = &next.shards[0];
+        assert_eq!((shard.epoch, shard.born, shard.moving), (2, 1, false));
+        assert_eq!(shard.primary, Some(old.replica.unwrap().node));
+        assert_eq!(shard.replica.unwrap().node, 0);
+    }
+
+    #[test]
+    fn nodes_that_come_back_get_their_share_again() {
+        for nodes in 3..=9 {
+            let (mut leader, mut map) = placed(nodes);
+            let mut now = 0;
+            let mut gone = 0;
+            for round in 0..1_000 + 100 * nodes {
+                now += 100;
+                // Every node leaves once, then all stay.
+                gone = if round % 20 == 0 { gone + 1 } else { gone };
+                for node in (0..nodes).filter(|&node| gone - 1 != node) {
+                    loop {
+                        let mut request = renew(node, &map);
+                        request.replicas = (map.shards.iter().enumerate())
+                            .filter(|(_, shard)| shard.primary == Some(node))
+                            .filter_map(|(i, shard)| {
+                                Some(ReplicaReport {
+                                    shard: i,
+                                    epoch: shard.epoch,
+                                    since: shard.replica?.since,
+                                    state: if round % 10 == 0 {
+                                        ReplicaState::Drained // Lets several moves overlap.
+                                    } else {
+                                        shard.replica?.ready.then_some(ReplicaState::Ready)?
+                                    },
+                                })
+                            })
+                            .collect();
+                        match leader.renew(&map, now, &request) {
+                            Answer::Propose(next) => map = next,
+                            _ => break,
+                        }
+                        leader.finished(1);
+                    }
+                }
+                if let Some(next) = leader.plan(&map, now) {
+                    map = next;
+                    leader.finished(1);
+                }
+                let mut copies = vec![0; nodes];
+                for shard in &map.shards {
+                    shard.primary.into_iter().for_each(|n| copies[n] += 1);
+                    shard.replica.iter().for_each(|r| copies[r.node] += 1);
+                }
+                assert!(copies.iter().all(|&n| n <= copies_per_node(nodes)));
+            }
+            assert_eq!(
+                leader.plan(&map, now),
+                None,
+                "{nodes} nodes: it never settles"
+            );
+            let mut primaries = vec![0; nodes];
+            let mut copies = vec![0; nodes];
+            for shard in &map.shards {
+                assert_eq!(shard.born, 1, "{nodes} nodes: a shard was emptied");
+                primaries[shard.primary.unwrap()] += 1;
+                copies[shard.primary.unwrap()] += 1;
+                copies[shard.replica.unwrap().node] += 1;
+            }
+            for counts in [&primaries, &copies] {
+                let spread = counts.iter().max().unwrap() - counts.iter().min().unwrap();
+                assert!(spread <= 1, "{nodes} nodes: {primaries:?} {copies:?}");
+            }
+        }
     }
 }

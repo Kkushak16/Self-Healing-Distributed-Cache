@@ -2,7 +2,7 @@
 
 A distributed in-memory cache in Rust. When a node dies, hangs or is cut off, the cluster is designed to move its data to a healthy copy, bring the failed node back safely, and protect the database behind it while it heals.
 
-**Status:** early development. Keys are spread over several nodes, and every shard has a copy on a second node. When a node dies or hangs, its shards move to their copies in a few seconds. A restarted node joins again. **Not built yet:** filling a new copy with existing data. After a failover, the shards involved have one copy, so a second failure can empty them.
+**Status:** early development. Keys are spread over several nodes, and every shard has a copy on a second node. When a node dies or hangs, its shards move to their copies in a few seconds. Every shard then gets a new copy, and a node that comes back gets its share of the work again. **Not built yet:** protection of the database behind the cache, and handling of slow nodes.
 
 ![Planned architecture](docs/diagrams/architecture.svg)
 
@@ -38,7 +38,7 @@ To start nodes yourself, give each one the same list in the same order, and a di
 
 Each node answers `MOVED` for slots that it does not serve.
 
-**Failover:** `scripts/failover_test.py` starts real clusters of three nodes, stops one node, and measures the time until every shard takes writes again. It does this for each node, once with `SIGKILL` and once with `SIGSTOP`. No key that had reached its copy was lost, and a paused node that woke up served no old data. On one machine, it took between 1.8 and 4.3 seconds. If the stopped node also leads the control group, a new leader must be elected first, and it waits until old leases have ended.
+**Failover:** `scripts/failover_test.py` starts real clusters of three nodes, stops one node, and measures the time until every shard takes writes again. It does this for each node, once with `SIGKILL` and once with `SIGSTOP`. No key that had reached its copy was lost, and a paused node that woke up served no old data. The test also kills every node once, one after the other, and waits for the cluster to heal in between: all 40,000 keys were still there. On one machine, it took between 1.8 and 4.3 seconds. If the stopped node also leads the control group, a new leader must be elected first, and it waits until old leases have ended.
 
 A write is confirmed before the copy has it, so a crash can lose the most recent ones. The [contract](docs/contract.md) gives the limits.
 
@@ -69,4 +69,5 @@ The simulation in `crates/core/tests/simulation.rs` runs whole clusters in one t
 ```bash
 quint run model/lease.qnt --main=safe --invariant=onePrimary --max-steps=40   # finds nothing
 quint run model/lease.qnt --main=hasty --invariant=onePrimary --max-steps=40  # finds two primaries
+quint run model/lease.qnt --main=careless --invariant=onePrimary --max-steps=40 --max-samples=1000000  # finds two primaries
 ```

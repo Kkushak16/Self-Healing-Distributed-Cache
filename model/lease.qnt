@@ -6,9 +6,13 @@ module lease {
   // How long a node may serve after it asked, and how long the leader waits after a grant.
   const LEASE: int
   const WAIT: int
+  // Whether the leader of a planned move checks that the old primary knew about it.
+  const CHECK: bool
 
-  type ShardMap = { version: int, primary: int }
-  type Renewal = { node: int, sent: int }
+  // While a shard is moving, its primary does not serve it.
+  type ShardMap = { version: int, primary: int, moving: bool }
+  // `version` is the newest map the node knew.
+  type Renewal = { node: int, sent: int, version: int }
   // A leader of the control group. An old one may not know yet that it was replaced.
   type Leader = { granted: int -> int, map: ShardMap, proposed: bool }
 
@@ -30,7 +34,7 @@ module lease {
   var maps: int -> ShardMap
   var ends: int -> int
 
-  pure val START: ShardMap = { version: 1, primary: 0 }
+  pure val START: ShardMap = { version: 1, primary: 0, moving: false }
 
   action init = all {
     now' = 0,
@@ -53,7 +57,7 @@ module lease {
 
   // Messages stay in their sets, so they can arrive late, twice, or never.
   action ask(node: int): bool = all {
-    asked' = asked.union(Set({ node: node, sent: now })),
+    asked' = asked.union(Set({ node: node, sent: now, version: maps.get(node).version })),
     now' = now, term' = term, leaders' = leaders, committed' = committed,
     checked' = checked, granted' = granted, proposals' = proposals, maps' = maps, ends' = ends,
   }
@@ -108,7 +112,40 @@ module lease {
       now - leader.granted.get(leader.map.primary) >= WAIT,
       leaders' = leaders.set(by, { ...leader, proposed: true }),
       proposals' = proposals.union(Set({
-        term: by, map: { version: leader.map.version + 1, primary: node }
+        term: by, map: { version: leader.map.version + 1, primary: node, moving: false }
+      })),
+      now' = now, term' = term, committed' = committed, asked' = asked,
+      checked' = checked, granted' = granted, maps' = maps, ends' = ends,
+    }
+  }
+
+  // Starts a planned move of the shard.
+  action startMove(by: int): bool = {
+    val leader = leaders.get(by)
+    all {
+      not(leader.proposed),
+      not(leader.map.moving),
+      leaders' = leaders.set(by, { ...leader, proposed: true }),
+      proposals' = proposals.union(Set({
+        term: by, map: { ...leader.map, version: leader.map.version + 1, moving: true }
+      })),
+      now' = now, term' = term, committed' = committed, asked' = asked,
+      checked' = checked, granted' = granted, maps' = maps, ends' = ends,
+    }
+  }
+
+  // Ends it. The request shows that the old primary has stopped, so there is no need to wait.
+  action endMove(request: { term: int, renewal: Renewal }, node: int): bool = {
+    val leader = leaders.get(request.term)
+    all {
+      not(leader.proposed),
+      leader.map.moving,
+      request.renewal.node == leader.map.primary,
+      CHECK implies request.renewal.version == leader.map.version,
+      leaders' = leaders.set(request.term, { ...leader, proposed: true }),
+      proposals' = proposals.union(Set({
+        term: request.term,
+        map: { version: leader.map.version + 1, primary: node, moving: false }
       })),
       now' = now, term' = term, committed' = committed, asked' = asked,
       checked' = checked, granted' = granted, maps' = maps, ends' = ends,
@@ -141,11 +178,20 @@ module lease {
     nondet by = oneOf(leaders.keys())
     nondet node = oneOf(NODES)
     propose(by, node),
+    nondet by = oneOf(leaders.keys())
+    startMove(by),
+    nondet request = oneOf(checked)
+    nondet node = oneOf(NODES)
+    endMove(request, node),
     nondet proposal = oneOf(proposals)
     commit(proposal),
   }
 
-  def serves(node: int): bool = now < ends.get(node) and maps.get(node).primary == node
+  def serves(node: int): bool = and {
+    now < ends.get(node),
+    maps.get(node).primary == node,
+    not(maps.get(node).moving),
+  }
 
   val onePrimary = NODES.filter(node => serves(node)).size() <= 1
 
@@ -154,10 +200,15 @@ module lease {
 }
 
 module safe {
-  import lease(LEASE = 2, WAIT = 3).*
+  import lease(LEASE = 2, WAIT = 3, CHECK = true).*
 }
 
 // Breaks the rule on purpose. A run must find two primaries.
 module hasty {
-  import lease(LEASE = 3, WAIT = 1).*
+  import lease(LEASE = 3, WAIT = 1, CHECK = true).*
+}
+
+// Ends a move without knowing that the old primary has stopped.
+module careless {
+  import lease(LEASE = 2, WAIT = 3, CHECK = false).*
 }

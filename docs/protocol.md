@@ -1,6 +1,6 @@
 # Protocol
 
-Draft 0.1. The numbers are starting values and will be tuned with measurements. Not built yet: the fill commands, planned moves, slow-node reports, and everything under "Rejoin and repair".
+Draft 0.1. The numbers are starting values and will be tuned with measurements. Not built yet: the fill commands and slow-node reports.
 
 ## Clients
 
@@ -19,6 +19,7 @@ Clients speak RESP2, the Redis protocol, and find nodes the way Redis Cluster cl
 |---|---|
 | `-MOVED <slot> <host>:<port>` | Another node is the primary |
 | `-CLUSTERDOWN` | The shard has no primary, or this node's lease has expired |
+| `-TRYAGAIN` | The shard is moving to another node; ask again in a moment |
 | `-CROSSSLOT` | One command names keys in different slots |
 
 `COMMAND` lists only the commands that name keys. Some clients read it to find the key in a command.
@@ -79,11 +80,20 @@ It reads the lease before each batch of commands and checks it again just before
    - Otherwise a healthy node becomes primary with an **empty** shard. An empty shard causes misses; an outdated copy would return old values.
 3. The control nodes learn the new map through Raft, and the others with their next renewal, at most 500 ms later. Clients learn it from `MOVED` or `CLUSTER SLOTS`.
 
-The new primary then needs a new replica. Until repair is built, that replica stays `syncing` unless the shard was empty, so a second failure can empty the shard.
+The same map gives the shard a new replica, which starts as `syncing` and gets a copy.
 
 ### Planned moves
 
-To move a shard from a live node, the leader first commits a map in which the shard has no primary. It commits the new primary only after the old one confirms it has stopped, or after 2.2 s.
+A node that comes back has no shards. The leader then moves some to it, until no node has two more than another. It starts a move only while fewer than four shards lack a ready replica, so repair after a failure comes first.
+
+A copy moves first: the leader chooses another replica, which gets a copy. Until that is `ready`, the shard has only one copy. Later, a primary can hand over to its `ready` replica:
+
+1. The leader commits a map that marks the shard as `moving`.
+2. The primary learns this map, stops serving the shard, and sends the rest of its log. Clients get `TRYAGAIN`.
+3. When the replica has confirmed everything, the primary says so in its next lease request. The leader accepts that only if the request was made with the current map. Otherwise it could be left over from an earlier move that was cancelled.
+4. The leader commits the replica as primary, with the epoch raised by one, and the old primary as its replica. The old primary keeps its data, because both have the same, so no copy is needed.
+
+While a shard is moving, nodes that know about it ask for leases every 50 ms instead of every 500 ms. If the replica falls behind or either node fails, the move is cancelled or becomes a normal failover.
 
 ## Failure detection
 
@@ -106,23 +116,34 @@ Each shard has a log of writes. The primary gives each write the next offset, ap
 - Operations carry absolute expiry times, never durations.
 - When the primary evicts a key or frees an expired one, it logs a delete. The replica never evicts or expires by itself. It does exactly what the log says, so both copies use the same slots.
 - Each shard has a fixed memory pool that is the same size on every node, so a replica always has room for what its primary holds. With `n` nodes, each one has room for `128 / (n - 1)` copies, at most 64: all shards twice, with one node gone.
-- One eighth of a node's memory, and at least 4 MiB, is for changes that wait for a replica. If this is full, the primary gives up the replica that would need more. That replica counts as `syncing` until it is repaired.
+- One eighth of a node's memory, and at least 4 MiB, is for changes that wait for a replica. If this is full, the primary gives up the replica that would need more. The leader then assigns a replica again, which gets a new copy.
 
 **Lag limit:** with every renewal, a primary lists the replicas that have not confirmed all writes older than 1 second. The leader marks them as `syncing` before it grants the lease. This gives the bound in promise P2: a promoted replica was at most 1 second behind when the last lease was requested, and the old primary served for at most 2 seconds after that.
 
 ## Rejoin and repair
 
-A replica tells the primary the last version it has. The primary then chooses:
+A restarted node has a new run ID and is empty. A node that was removed while it was cut off drops its data when it learns that. Both join again without shards and get new ones as described under "Planned moves".
+
+When a primary gets a replica, it first asks for the offset of the last change the replica has:
 
 | Situation | Action |
 |---|---|
-| Same epoch, and the log still holds the next offset | Replay the log |
-| Previous epoch, offset not beyond the point where the new epoch began, and the log still holds the next offset | Replay the log |
-| Anything else, including writes the new primary never received | Drop the shard and copy it |
+| The log still holds the next offset | Send the rest of the log |
+| The replica is empty | Copy the shard |
+| Anything else | Report the replica as lost. The leader then assigns one again, which starts empty |
 
-**Copy:** the primary sends entries with their versions, most used first, at a limited rate, while new writes keep flowing through the log. The replica keeps the newer version of each key. Until the copy ends it also remembers the versions of deleted keys, so an old copied entry cannot bring a deleted key back.
+The first case covers lost connections and pauses that are shorter than a lease, and a primary that has just handed over its shard. A longer absence always needs a copy, because the leader has given the shard to another node by then.
 
-The primary reports the replica as caught up only when the copy is finished and the replica is within the lag limit. The leader then marks it `ready`.
+**Copy:** the primary goes through its hash table and puts every entry into the log, between the new changes. It adds about 256 KiB at a time, when the replica has confirmed the last part, and no more while the log uses over half of its memory. The replica applies the log in order. So at every offset it holds a part of what the primary held then:
+
+- An old copied entry cannot replace a newer value or bring back a deleted key. No versions of single keys are needed.
+- The replica never needs more memory than the primary.
+
+An entry stays in its hash bucket for as long as it exists, so a change during the copy cannot make the primary miss one. Hot entries do not go first, because a replica takes over only when it has everything. Each entry carries how often it was used instead, so that a promoted copy evicts the right ones.
+
+A replica is reported `ready` only when it has confirmed the whole copy and is within the lag limit. Every assignment of a replica gets at most one copy. If the log runs out of memory later, the replica is lost and assigned again, so a `ready` replica is never emptied.
+
+One late message needs care: a request that calls the replica `ready` could arrive after a later one that did not. If the map version has changed since, the leader ignores it. If not, the primary reports the replica as lost, which makes the late request invalid.
 
 ## Between nodes
 

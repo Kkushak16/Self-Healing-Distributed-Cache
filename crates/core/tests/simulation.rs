@@ -6,10 +6,11 @@
 //!
 //! - After every step: no shard has two serving primaries (promise P1).
 //! - At every promotion: the new primary lacks only writes from the last 3 seconds (P2, P3).
-//! - At the end: the cluster has recovered.
+//! - At the end: the cluster has recovered, its shards are spread evenly, and both copies of every
+//!   shard are equal (P4).
 
 use cache_core::cache::{Append, Cache, Have, Moment};
-use cache_core::control::{Answer, Grant, Leader, RENEW_MS, Renew};
+use cache_core::control::{Answer, Grant, Leader, Renew};
 use cache_core::map::{Nodes, ShardMap};
 use cache_core::rng::Rng;
 use cache_core::slot::{shard_of, slot_of};
@@ -24,7 +25,8 @@ const KEYS: u64 = 300;
 /// Simulated time is in microseconds.
 const MS: u64 = 1_000;
 const FAULTS_END: u64 = 40_000 * MS;
-const END: u64 = 70_000 * MS;
+/// The longest faults go on for 24 seconds after that, and then the nodes are balanced.
+const END: u64 = 110_000 * MS;
 /// Losing writes older than this breaks the contract. Clocks here run up to 4.5% wrong.
 const MAX_LOSS: u64 = 3_150 * MS;
 
@@ -107,6 +109,7 @@ struct Host {
     clock_rate: f64,
     cache: Cache,
     cursors: [usize; NODES],
+    renewed: u64,
     swim: Swim,
     leader: Leader,
     leading: Option<Leading>,
@@ -170,6 +173,7 @@ impl Sim {
                 clock_rate: 0.955 + rng.below(91) as f64 / 1_000.0,
                 cache: Cache::clustered(nodes.clone(), me, 1, 1 << 20, 1),
                 cursors: [0; NODES],
+                renewed: 0,
                 swim: Swim::new(me, NODES, 0),
                 leader: Leader::new(NODES),
                 leading: None,
@@ -346,12 +350,15 @@ impl Sim {
                 self.after(node, 50 * MS, Step::Tick);
             }
             Step::Renew => {
-                let host = &self.hosts[node];
-                let renew = host.cache.renewal(mono, host.swim.failed());
-                for voter in 0..VOTERS {
-                    self.send(node, voter, Mail::Renew(renew.clone()));
+                let host = &mut self.hosts[node];
+                if mono - host.renewed >= host.cache.renew_delay() {
+                    host.renewed = mono;
+                    let renew = host.cache.renewal(mono, host.swim.failed());
+                    for voter in 0..VOTERS {
+                        self.send(node, voter, Mail::Renew(renew.clone()));
+                    }
                 }
-                self.after(node, RENEW_MS * MS, Step::Renew);
+                self.after(node, 50 * MS, Step::Renew);
             }
             Step::Replicate => {
                 for to in 0..NODES {
@@ -685,6 +692,31 @@ impl Sim {
             served |= self.serving(node);
         }
         assert_eq!(served, u64::MAX, "shards without a primary");
+
+        let map = self.hosts[0].cache.map();
+        // Sends what is still on its way.
+        for from in 0..NODES {
+            for to in 0..NODES {
+                let (source, target) = (&self.hosts[from].cache, &self.hosts[to].cache);
+                for append in std::iter::from_fn(|| source.changes_for(to, &mut 0).pop()) {
+                    source.confirmed(&target.replicate(&append).unwrap());
+                }
+            }
+        }
+        let mut primaries = [0; NODES];
+        for (i, shard) in map.shards.iter().enumerate() {
+            let (primary, replica) = (shard.primary.unwrap(), shard.replica.unwrap());
+            assert!(replica.ready && !shard.moving, "shard {i} has not healed");
+            let (primary_copy, copy) =
+                (&self.hosts[primary].cache, &self.hosts[replica.node].cache);
+            assert!(
+                primary_copy.same_copy(copy, i),
+                "shard {i}: the copies differ"
+            );
+            primaries[primary] += 1;
+        }
+        let spread = primaries.iter().max().unwrap() - primaries.iter().min().unwrap();
+        assert!(spread <= 2, "uneven: {primaries:?}");
     }
 }
 

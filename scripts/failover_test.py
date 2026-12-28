@@ -64,6 +64,11 @@ class Cluster:
             for i in info
         )
 
+    def healed(self):
+        """Every shard has two good copies, and every node has its share of the work."""
+        shares = [int(node.info()["primary_shards"]) for node in self.direct]
+        return self.replicated() and max(shares) - min(shares) <= 1
+
     def set(self, key, value, skip):
         """One attempt. Returns whether a node confirmed the write."""
         node = self.owner.get(key, 0)
@@ -131,7 +136,39 @@ def scenario(first, victim, how, results):
         lost = sum(client.get(f"key:{n}") != b"%d" % n for n in range(KEYS))
         assert lost == 0, f"{lost} replicated keys were lost"
         assert all(client.get(key) == b"new" for key in shards)
-        results.put((how.name, victim, outage))
+        results.put(f"{how.name} node {victim}: all shards took writes again after {outage:.1f} s")
+    finally:
+        cluster.stop()
+
+
+def rolling_restart(first, results):
+    """Kills every node once, one after the other. The copies must carry all data through it."""
+    cluster = Cluster(first)
+    try:
+        cluster.wait(cluster.replicated)
+        client = RedisCluster(host="127.0.0.1", port=first, protocol=2)
+        pipe = client.pipeline()
+        for n in range(20 * KEYS):
+            pipe.set(f"key:{n}", f"{n}:" + "v" * (n % 500))
+        assert all(pipe.execute())
+        slowest = 0
+        for node in range(NODES):
+            cluster.wait(cluster.healed)
+            cluster.processes[node].kill()
+            cluster.processes[node].wait()
+            start = time.monotonic()
+            cluster.processes[node] = cluster.start(node)
+            cluster.wait(lambda: serving(cluster.direct[node]))
+            cluster.wait(cluster.healed, 60)
+            slowest = max(slowest, time.monotonic() - start)
+        client = RedisCluster(host="127.0.0.1", port=first, protocol=2)
+        pipe = client.pipeline()
+        for n in range(20 * KEYS):
+            pipe.get(f"key:{n}")
+        found = pipe.execute()
+        lost = sum(v != (f"{n}:" + "v" * (n % 500)).encode() for n, v in enumerate(found))
+        assert lost == 0, f"{lost} keys were lost"
+        results.put(f"each node killed in turn: {20 * KEYS} keys kept, healed within {slowest:.1f} s")
     finally:
         cluster.stop()
 
@@ -153,7 +190,7 @@ def restart(first, results):
         assert min(int(node.info()["map_version"]) for node in cluster.direct) > version
         client = RedisCluster(host="127.0.0.1", port=first, protocol=2)
         assert client.get("key") is None and client.set("key", "new")
-        results.put(("SIGKILL", "0, 1 and 2", outage))
+        results.put(f"all nodes killed: ready again after {outage:.1f} s")
     finally:
         cluster.stop()
 
@@ -166,15 +203,14 @@ def main():
             multiprocessing.Process(target=scenario, args=(FIRST + 10 * victim, victim, how, results))
             for victim in range(NODES)
         ]
-        if how == signal.SIGKILL:
-            runs.append(multiprocessing.Process(target=restart, args=(FIRST + 10 * NODES, results)))
+        extra = restart if how == signal.SIGKILL else rolling_restart
+        runs.append(multiprocessing.Process(target=extra, args=(FIRST + 10 * NODES, results)))
         [run.start() for run in runs]
         [run.join() for run in runs]
         if any(run.exitcode for run in runs):
             sys.exit("failover test failed")
-    for _ in range(2 * NODES + 1):
-        how, victim, outage = results.get()
-        print(f"{how} node {victim}: all shards took writes again after {outage:.1f} s")
+    for _ in range(2 * NODES + 2):
+        print(results.get())
     print("failover test passed")
 
 

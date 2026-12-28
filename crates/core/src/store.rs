@@ -195,6 +195,13 @@ pub struct Shard {
 /// One change to a shard, written like a client command.
 pub type Change = Box<[u8]>;
 
+fn encode(parts: &[&[u8]]) -> Change {
+    let mut op = Vec::with_capacity(32 + parts.iter().map(|p| p.len() + 16).sum::<usize>());
+    resp::array(&mut op, parts.len());
+    parts.iter().for_each(|part| resp::bulk(&mut op, part));
+    op.into()
+}
+
 impl Shard {
     /// `seed` should be secret and random in production, so clients cannot choose colliding keys.
     pub fn new(memory: usize, seed: u64) -> Self {
@@ -353,10 +360,7 @@ impl Shard {
 
     fn record(&mut self, parts: &[&[u8]]) {
         if let Some(journal) = &mut self.journal {
-            let mut op = Vec::with_capacity(32 + parts.iter().map(|p| p.len() + 16).sum::<usize>());
-            resp::array(&mut op, parts.len());
-            parts.iter().for_each(|part| resp::bulk(&mut op, part));
-            journal.push(op.into());
+            journal.push(encode(parts));
         }
     }
 
@@ -371,6 +375,23 @@ impl Shard {
                     let _ = self.set(key, value, at, 0);
                 }
             }
+            [b"C", key, value, at, [heat]] => {
+                if let Ok(at) = time(at)
+                    && self.set(key, value, at, 0).is_ok()
+                    && let Some((at, _)) = self.find(key, self.hash(key))
+                {
+                    self.unlink(at);
+                    self.update(at, |entry| entry.uses = heat & MAX_USES);
+                    self.push(
+                        at,
+                        if *heat > MAX_USES {
+                            Queue::Main
+                        } else {
+                            Queue::Small
+                        },
+                    );
+                }
+            }
             [b"E", key, at] => {
                 if let Ok(at) = time(at) {
                     self.set_expiry(key, at, 0);
@@ -381,6 +402,49 @@ impl Shard {
             }
             _ => {}
         }
+    }
+
+    /// Writes the entries of the next hash buckets as changes, until they have about `size` bytes.
+    /// `bucket` is where to go on, or `None` after the last one. An entry never changes its bucket,
+    /// so none is missed if the shard changes between two calls.
+    pub fn export(&self, bucket: &mut Option<usize>, size: usize) -> Vec<Change> {
+        let (mut changes, mut bytes) = (Vec::new(), 0);
+        while let Some(current) = *bucket
+            && bytes < size
+        {
+            let mut at = self.buckets[current];
+            while at != NIL {
+                let entry = self.load(at);
+                let key = self.key(at, &entry).collect::<Vec<_>>().concat();
+                let value = self.value(at, &entry).collect::<Vec<_>>().concat();
+                // How useful the entry is, so that a promoted copy evicts the right ones.
+                let heat = entry.uses
+                    + if entry.queue == Queue::Main {
+                        MAX_USES + 1
+                    } else {
+                        0
+                    };
+                let expiry = entry.expires_at.to_le_bytes();
+                let change = encode(&[b"C", &key, &value, &expiry, &[heat]]);
+                bytes += change.len();
+                changes.push(change);
+                at = entry.chain;
+            }
+            *bucket = Some(current + 1).filter(|&next| next < self.buckets.len());
+        }
+        changes
+    }
+
+    /// Equal for two shards that hold the same keys, values and expiry times.
+    pub fn checksum(&self) -> u64 {
+        let changes = self.export(&mut Some(0), usize::MAX);
+        let hash = |change: Change| {
+            let mut hasher = DefaultHasher::new();
+            // Without the last part, which says how useful the entry is.
+            hasher.write(&change[..change.len() - 3]);
+            hasher.finish()
+        };
+        changes.into_iter().map(hash).fold(0, u64::wrapping_add)
     }
 
     /// Reads a value without counting as a use.

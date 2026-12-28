@@ -3,7 +3,10 @@
 //! Each shard is locked by itself. Its role changes under the same lock that commands take, so a
 //! command never runs on a shard that has moved away.
 
-use crate::control::{Grant, LAG_MS, LEASE_MS, Renew, ReplicaReport, copies_per_node};
+use crate::control::{
+    Grant, HURRY_MS, LAG_MS, LEASE_MS, RENEW_MS, Renew, ReplicaReport, ReplicaState,
+    copies_per_node,
+};
 use crate::map::{self, Assignment, Node, Nodes, ShardMap};
 use crate::resp;
 use crate::slot::{SHARDS, shard_of, slot_of};
@@ -38,6 +41,8 @@ const BAD_EXPIRY: &str = "ERR invalid expire time";
 const MIN_LOG: usize = 4 << 20;
 /// A replication message ends after this many bytes, or after one longer change.
 const BATCH: usize = 1 << 20;
+/// A copy reads this many bytes at a time, while commands for the shard wait.
+const COPY_BATCH: usize = 256 << 10;
 
 pub struct Cache {
     nodes: Nodes,
@@ -77,6 +82,10 @@ struct Copy {
     /// made.
     log: VecDeque<(u64, Change)>,
     link: Link,
+    /// Primary only: the shard is moving to its replica, so it takes no commands.
+    stopped: bool,
+    /// The map version in which this primary last called its replica ready.
+    claimed: u64,
 }
 
 /// What a primary knows about its replica.
@@ -84,9 +93,19 @@ struct Copy {
 enum Link {
     /// The replica has not answered yet.
     Unknown,
+    /// The replica started empty and gets every entry through the log, between the new changes.
+    Copying {
+        /// The offset at which the copy began.
+        start: u64,
+        /// The next bucket to copy, or `None` if all are in the log.
+        bucket: Option<usize>,
+        /// The offset of the last copied entry.
+        until: u64,
+    },
+    /// The replica has everything except what is in the log.
     Synced,
-    /// The log no longer reaches back to what the replica has, or there is no replica.
-    // shortcut: such a replica stays behind until the shard moves; phase 4 copies the shard to it.
+    /// The log no longer reaches back to what the replica has, or there is no replica. The control
+    /// group must assign one again.
     Lost,
 }
 
@@ -98,6 +117,8 @@ pub struct Append {
     pub since: u64,
     /// The offset of the first change.
     pub first: u64,
+    /// If this equals `first`, an empty replica may start here. Otherwise it needs offset 1.
+    pub start: u64,
     #[serde(with = "serde_bytes")]
     pub changes: Vec<u8>,
 }
@@ -139,6 +160,7 @@ impl From<&'static str> for Failure {
     }
 }
 
+const MOVING: &str = "TRYAGAIN The slot is moving to another node";
 const DOWN: &str = "CLUSTERDOWN This node may not serve the slot now";
 
 impl Cache {
@@ -173,6 +195,8 @@ impl Cache {
                 data: None,
                 log: VecDeque::new(),
                 link: Link::Lost,
+                stopped: false,
+                claimed: 0,
             })
         };
         Self {
@@ -233,6 +257,7 @@ impl Cache {
     /// Changes the role of one copy, and keeps its data only if it is the right data.
     fn adopt(&self, copy: &mut Copy, new: &Assignment, mine: bool) {
         let replica = new.replica.filter(|r| mine && r.node == self.me);
+        let was_primary = copy.role == Role::Primary;
         let (role, since, keep) = if mine && new.primary == Some(self.me) {
             let keep = match copy.role {
                 Role::Primary => copy.epoch == new.epoch,
@@ -241,12 +266,19 @@ impl Cache {
             };
             (Role::Primary, new.replica.map_or(0, |r| r.since), keep)
         } else if let Some(replica) = replica {
-            let same = (copy.epoch, copy.since) == (new.epoch, replica.since);
-            (
-                Role::Replica,
-                replica.since,
-                copy.role == Role::Replica && same,
-            )
+            let keep = match copy.role {
+                Role::Replica => (copy.epoch, copy.since) == (new.epoch, replica.since),
+                // After a move, the old primary has the same data as the new one had at the start.
+                Role::Primary => {
+                    copy.stopped
+                        && copy.link == Link::Synced
+                        && copy.log.is_empty()
+                        && copy.epoch + 1 == new.epoch
+                        && new.born != new.epoch
+                }
+                Role::None => false,
+            };
+            (Role::Replica, replica.since, keep)
         } else {
             (Role::None, 0, false)
         };
@@ -264,11 +296,14 @@ impl Cache {
                 .filter(|_| role == Role::Primary && since != 0);
             if let Some(data) = data {
                 copy.offset = copy.offset.max(u64::from(!data.is_empty()));
+                // It may have changed without counting. No replica may then seem up to date.
+                copy.offset += u64::from(keep && was_primary);
                 data.journal = Some(Vec::new());
                 copy.link = Link::Unknown;
             }
         }
         (copy.role, copy.epoch, copy.since) = (role, new.epoch, since);
+        copy.stopped = role == Role::Primary && new.moving;
     }
 
     fn cut_log(&self, copy: &mut Copy, link: Link) {
@@ -282,15 +317,35 @@ impl Cache {
 
     /// Prepares a lease request.
     pub fn renewal(&self, mono: u64, failed: Vec<usize>) -> Renew {
-        let version = self.map().version;
+        let map = self.map();
+        let version = map.version;
         let report = |(shard, copy): (usize, &Mutex<Copy>)| {
-            let copy = lock(copy);
+            let copy = &mut *lock(copy);
+            if copy.role != Role::Primary || copy.since == 0 {
+                return None;
+            }
             let oldest = copy.log.front().map_or(mono, |(made, _)| *made);
-            (copy.role == Role::Primary && copy.since != 0).then(|| ReplicaReport {
+            let in_time = mono.saturating_sub(oldest) <= LAG_MS;
+            let known_ready = map.shards[shard].replica.is_some_and(|r| r.ready);
+            if copy.link == Link::Synced && !in_time && !known_ready && copy.claimed == version {
+                // A request that calls this replica ready may still be on its way, and nothing
+                // would show that it is outdated. A new assignment does.
+                self.cut_log(copy, Link::Lost);
+            }
+            let state = match copy.link {
+                Link::Lost => ReplicaState::Lost,
+                Link::Synced if copy.stopped && copy.log.is_empty() => ReplicaState::Drained,
+                Link::Synced if in_time => ReplicaState::Ready,
+                _ => ReplicaState::Behind,
+            };
+            if matches!(state, ReplicaState::Ready | ReplicaState::Drained) {
+                copy.claimed = version;
+            }
+            Some(ReplicaReport {
                 shard,
                 epoch: copy.epoch,
                 since: copy.since,
-                ready: copy.link == Link::Synced && mono.saturating_sub(oldest) <= LAG_MS,
+                state,
             })
         };
         Renew {
@@ -301,6 +356,13 @@ impl Cache {
             replicas: self.copies.iter().enumerate().filter_map(report).collect(),
             failed,
         }
+    }
+
+    /// How long to wait before the next lease request. A moving shard serves nobody, so its nodes
+    /// ask more often.
+    pub fn renew_delay(&self) -> u64 {
+        let moving = self.map().shards.iter().any(|shard| shard.moving);
+        if moving { HURRY_MS } else { RENEW_MS }
     }
 
     /// Takes a lease. The map goes first: a shard that moved away must stop before the lease grows.
@@ -322,14 +384,15 @@ impl Cache {
             if map.shards[shard].replica.is_none_or(|r| r.node != node) {
                 continue;
             }
-            let copy = lock(&self.copies[shard]);
-            let nothing_new = copy.link == Link::Synced && copy.log.is_empty();
+            let copy = &mut *lock(&self.copies[shard]);
+            self.copy_more(copy);
+            let nothing_new = copy.link != Link::Unknown && copy.log.is_empty();
             if copy.role != Role::Primary || copy.link == Link::Lost || nothing_new {
                 continue;
             }
             let mut changes = Vec::new();
             // Until the replica has said what it has, only ask.
-            if copy.link == Link::Synced {
+            if copy.link != Link::Unknown {
                 for (_, change) in &copy.log {
                     if bytes > 0 && bytes + change.len() > BATCH {
                         break;
@@ -343,6 +406,10 @@ impl Cache {
                 epoch: copy.epoch,
                 since: copy.since,
                 first: copy.offset + 1 - copy.log.len() as u64,
+                start: match copy.link {
+                    Link::Copying { start, .. } => start,
+                    _ => 1,
+                },
                 changes,
             });
             *cursor = shard + 1;
@@ -351,6 +418,47 @@ impl Cache {
             }
         }
         batch
+    }
+
+    /// Puts the next entries of a copy in the log when the replica has the last ones.
+    ///
+    /// They go through the same log as new changes. So the replica always holds a part of what the
+    /// primary held at that offset: a copied entry cannot replace a newer value or bring back a
+    /// deleted key, and the replica never needs more memory than the primary.
+    fn copy_more(&self, copy: &mut Copy) {
+        let Link::Copying {
+            start,
+            mut bucket,
+            until,
+        } = copy.link
+        else {
+            return;
+        };
+        let confirmed = copy.offset - copy.log.len() as u64;
+        // The other half of the log's memory stays free for new changes.
+        let full = self.log_bytes.load(Ordering::Relaxed) > self.log_limit / 2;
+        let Some(data) = copy.data.as_ref() else {
+            return;
+        };
+        if bucket.is_none() || confirmed < until || full {
+            return;
+        }
+        for change in data.export(&mut bucket, COPY_BATCH) {
+            self.log_bytes.fetch_add(change.len(), Ordering::Relaxed);
+            copy.offset += 1;
+            // The time does not matter: all of these are confirmed before the replica is ready.
+            copy.log.push_back((0, change));
+        }
+        copy.link = if bucket.is_none() && confirmed == copy.offset {
+            // The last buckets were empty, so there is no answer to wait for.
+            Link::Synced
+        } else {
+            Link::Copying {
+                start,
+                bucket,
+                until: copy.offset,
+            }
+        };
     }
 
     /// Whether changes wait for a replica.
@@ -363,7 +471,8 @@ impl Cache {
         let mut copy = lock(self.copies.get(append.shard)?);
         let copy = &mut *copy;
         let known = (copy.epoch, copy.since) == (append.epoch, append.since);
-        if copy.role == Role::Replica && known && append.first <= copy.offset + 1 {
+        let may_start = copy.offset == 0 && append.first == append.start;
+        if copy.role == Role::Replica && known && (may_start || append.first <= copy.offset + 1) {
             let data = copy.data.as_mut()?;
             let (mut at, mut offset) = (0, append.first);
             while let Ok(Some(change)) = resp::parse(&append.changes[at..]) {
@@ -406,13 +515,35 @@ impl Cache {
             // An old answer can arrive late. It says less than what is already confirmed.
             if copy.link == Link::Unknown {
                 self.cut_log(copy, Link::Lost);
+                if have.offset == 0 {
+                    self.start_copy(copy);
+                }
             }
             return;
         }
         let confirmed = copy.log.len() - missing as usize;
         let bytes = copy.log.drain(..confirmed).map(|(_, c)| c.len()).sum();
         self.log_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        copy.link = Link::Synced;
+        match copy.link {
+            Link::Copying { bucket, until, .. } if bucket.is_some() || have.offset < until => {}
+            _ => copy.link = Link::Synced,
+        }
+    }
+
+    fn start_copy(&self, copy: &mut Copy) {
+        if let Some(data) = &mut copy.data {
+            data.journal = Some(Vec::new());
+            // Something to confirm, even if the shard is empty. `replay` ignores it.
+            copy.offset += 1;
+            let marker: Change = (*b"*1\r\n$1\r\nN\r\n").into();
+            self.log_bytes.fetch_add(marker.len(), Ordering::Relaxed);
+            copy.log.push_back((0, marker));
+            copy.link = Link::Copying {
+                start: copy.offset,
+                bucket: Some(0),
+                until: copy.offset,
+            };
+        }
     }
 
     /// The shards this node would serve at this time, one bit each.
@@ -420,8 +551,10 @@ impl Cache {
         if !self.begin(0, mono).leased() {
             return 0;
         }
-        let bit =
-            |(i, copy): (usize, &Mutex<Copy>)| u64::from(lock(copy).role == Role::Primary) << i;
+        let bit = |(i, copy): (usize, &Mutex<Copy>)| {
+            let copy = lock(copy);
+            u64::from(copy.role == Role::Primary && !copy.stopped) << i
+        };
         self.copies.iter().enumerate().map(bit).sum()
     }
 
@@ -574,6 +707,9 @@ impl Cache {
         if !now.leased() {
             return Err(DOWN.into());
         }
+        if copy.stopped {
+            return Err(MOVING.into());
+        }
         let result = action(data);
         if data.journal.as_ref().is_some_and(|j| !j.is_empty()) {
             self.log_changes(copy, now.mono);
@@ -646,6 +782,18 @@ impl Cache {
                 .sum::<usize>();
         }
         assert_eq!(bytes, self.log_bytes.load(Ordering::Relaxed));
+    }
+
+    /// For tests: whether this node's copy of a shard equals another node's.
+    #[doc(hidden)]
+    pub fn same_copy(&self, other: &Self, shard: usize) -> bool {
+        let sum = |cache: &Self| {
+            lock(&cache.copies[shard])
+                .data
+                .as_ref()
+                .map(Shard::checksum)
+        };
+        sum(self).is_some() && sum(self) == sum(other)
     }
 
     /// For tests: reads a key whatever the role and the lease are.
@@ -765,6 +913,11 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What a node says about the replica of shard 0.
+    fn state(node: &Cache, mono: u64) -> ReplicaState {
+        node.renewal(mono, vec![]).replicas[0].state
     }
 
     /// Runs a space-separated command at time `now` and returns the raw reply.
@@ -925,17 +1078,20 @@ mod tests {
         ] {
             run(&nodes[0], 0, &command);
         }
-        assert!(!nodes[0].renewal(0, vec![]).replicas[0].ready, "not synced");
+        assert_eq!(state(&nodes[0], 0), ReplicaState::Behind, "not synced");
         sync(&nodes);
-        assert!(nodes[0].renewal(0, vec![]).replicas[0].ready);
+        assert_eq!(state(&nodes[0], 0), ReplicaState::Ready);
         nodes.iter().for_each(Cache::check);
 
         run(&nodes[0], 0, &format!("SET {KEY} unsent"));
-        assert!(nodes[0].renewal(LAG_MS, vec![]).replicas[0].ready);
-        assert!(!nodes[0].renewal(LAG_MS + 1, vec![]).replicas[0].ready);
         let late = nodes[0].changes_for(1, &mut 0);
-
         map.version = 2;
+        map.shards[0].replica.as_mut().unwrap().ready = true;
+        nodes[0].apply(&map);
+        assert_eq!(state(&nodes[0], LAG_MS), ReplicaState::Ready);
+        assert_eq!(state(&nodes[0], LAG_MS + 1), ReplicaState::Behind);
+
+        map.version = 3;
         (map.shards[0].primary, map.shards[0].epoch) = (Some(1), 2);
         map.shards[0].replica = None;
         nodes[1].apply(&map);
@@ -964,29 +1120,143 @@ mod tests {
         assert_eq!(run(&nodes[1], 0, &format!("GET {KEY}")), "$-1\r\n");
     }
 
+    /// Gives shard 0 a new replica.
+    fn assign(nodes: &[Cache], map: &mut ShardMap, node: usize) {
+        map.version += 1;
+        map.shards[0].replica = Some(Replica {
+            node,
+            since: map.version,
+            ready: false,
+        });
+        nodes.iter().for_each(|node| node.apply(map));
+    }
+
+    /// Keys of shard 0.
+    fn keys() -> impl Iterator<Item = String> {
+        let keys = (0..).map(|i| format!("key:{i}"));
+        keys.filter(|key| shard_of(slot_of(key.as_bytes())) == 0)
+    }
+
     #[test]
-    fn a_replica_without_the_start_of_the_log_is_never_ready() {
-        let (nodes, mut map) = cluster(3);
-        run(&nodes[0], 0, &format!("SET {KEY} x"));
-        sync(&nodes);
-        // The same node is chosen again, but it has dropped its copy in between.
-        for (version, replica) in [
-            (2, None),
-            (
-                3,
-                Some(Replica {
-                    node: 1,
-                    since: 3,
-                    ready: false,
-                }),
-            ),
-        ] {
-            (map.version, map.shards[0].replica) = (version, replica);
-            nodes.iter().for_each(|node| node.apply(&map));
+    fn a_new_replica_gets_a_copy_while_the_shard_changes() {
+        for seed in 0..50 {
+            let mut rng = crate::rng::Rng(seed);
+            let (nodes, mut map) = cluster(3);
+            sync(&nodes);
+            let keys: Vec<String> = keys().take(60).collect();
+            let mut change = |time: u64| {
+                let key = &keys[rng.below(60) as usize];
+                let command = match rng.below(10) {
+                    0 => format!("DEL {key}"),
+                    1 => format!("PEXPIRE {key} {}", 1 + rng.below(50)),
+                    2 => format!("GET {key}"),
+                    n => format!("SET {key} {time}{}", "v".repeat((n * n * 20) as usize)),
+                };
+                run(&nodes[0], time, &command);
+                rng.below(3) == 0
+            };
+            for time in 0..200 {
+                change(time);
+            }
+            assign(&nodes, &mut map, 2);
+            let mut time = 200;
+            // Messages of many sizes: the copy goes on only after each answer.
+            while state(&nodes[0], 0) != ReplicaState::Ready {
+                assert!(time < 2_000, "the copy never ends");
+                while !change(time) {
+                    time += 1;
+                }
+                time += 1;
+                for append in nodes[0].changes_for(2, &mut 0) {
+                    if time.is_multiple_of(5) {
+                        continue; // Lost.
+                    }
+                    nodes[0].confirmed(&nodes[2].replicate(&append).unwrap());
+                }
+            }
+            sync(&nodes);
+            assert!(nodes[0].same_copy(&nodes[2], 0), "seed {seed}");
+            nodes.iter().for_each(Cache::check);
         }
+    }
+
+    #[test]
+    fn a_replica_that_falls_behind_after_a_claim_must_start_again() {
+        let (nodes, _) = cluster(3);
         sync(&nodes);
-        assert!(!nodes[0].renewal(0, vec![]).replicas[0].ready);
-        assert_eq!(nodes[1].peek(KEY.as_bytes()), None);
+        assert_eq!(state(&nodes[0], 0), ReplicaState::Ready);
+        run(&nodes[0], 0, &format!("SET {KEY} unsent"));
+        // The map does not call it ready yet, so the claim may still arrive after this.
+        assert_eq!(state(&nodes[0], LAG_MS + 1), ReplicaState::Lost);
+    }
+
+    #[test]
+    fn an_old_primary_keeps_its_data_only_if_it_is_still_the_same() {
+        let write = |node: &Cache, value: u8| run(node, 0, &format!("SET {KEY} {value}"));
+        // A failover: the old primary has a write that the new one never got.
+        let (nodes, mut map) = cluster(3);
+        sync(&nodes);
+        write(&nodes[0], 1);
+        (map.shards[0].primary, map.shards[0].epoch) = (Some(1), 2);
+        assign(&nodes, &mut map, 0);
+        assert_eq!(nodes[0].peek(KEY.as_bytes()), None);
+
+        // A move: it is the same at first, but it hears of the move only after another write.
+        let (nodes, mut map) = cluster(3);
+        write(&nodes[0], 1);
+        sync(&nodes);
+        (map.version, map.shards[0].moving) = (2, true);
+        nodes.iter().for_each(|node| node.apply(&map));
+        (map.version, map.shards[0].moving) = (3, false);
+        (map.shards[0].primary, map.shards[0].epoch) = (Some(1), 2);
+        map.shards[0].replica = None;
+        nodes[1].apply(&map);
+        write(&nodes[1], 2);
+        assign(&nodes, &mut map, 0);
+        sync(&nodes);
+        let ready = state(&nodes[1], 0) == ReplicaState::Ready;
+        assert!(!ready || nodes[0].same_copy(&nodes[1], 0));
+    }
+
+    #[test]
+    fn a_moved_shard_loses_nothing_and_needs_no_copy() {
+        let (nodes, mut map) = cluster(3);
+        let key = keys().next().unwrap();
+        run(&nodes[0], 0, &format!("SET {key} 1"));
+        sync(&nodes);
+        run(&nodes[0], 0, &format!("SET {key} 2"));
+        map.version = 2;
+        map.shards[0].moving = true;
+        nodes.iter().for_each(|node| node.apply(&map));
+        assert!(run(&nodes[0], 0, &format!("SET {key} 3")).starts_with("-TRYAGAIN"));
+        assert_eq!(state(&nodes[0], 0), ReplicaState::Ready, "one change waits");
+        sync(&nodes);
+        assert_eq!(state(&nodes[0], 0), ReplicaState::Drained);
+
+        (map.version, map.shards[0].epoch) = (3, 2);
+        (map.shards[0].primary, map.shards[0].moving) = (Some(1), false);
+        map.shards[0].replica = Some(Replica {
+            node: 0,
+            since: 3,
+            ready: false,
+        });
+        nodes.iter().for_each(|node| node.apply(&map));
+        assert_eq!(run(&nodes[1], 0, &format!("GET {key}")), "$1\r\n2\r\n");
+        for append in nodes[1].changes_for(0, &mut 0) {
+            nodes[1].confirmed(&nodes[0].replicate(&append).unwrap());
+        }
+        let link = lock(&nodes[1].copies[0]).link;
+        assert_eq!(link, Link::Synced, "the old primary still has everything");
+
+        // If the shard changed without a replica, the old primary must not seem up to date.
+        map.version = 4;
+        map.shards[0].replica = None;
+        nodes[1].apply(&map);
+        run(&nodes[1], 0, &format!("SET {key} 4"));
+        assign(&nodes[1..2], &mut map, 2);
+        assign(&nodes, &mut map, 0);
+        sync(&nodes);
+        assert!(nodes[0].same_copy(&nodes[1], 0));
     }
 
     #[test]
@@ -998,7 +1268,7 @@ mod tests {
             assert_eq!(run(&nodes[0], 0, &command), "+OK\r\n");
         }
         assert!(nodes[0].log_bytes.load(Ordering::Relaxed) <= MIN_LOG);
-        assert!(!nodes[0].renewal(0, vec![]).replicas[0].ready);
+        assert_eq!(state(&nodes[0], 0), ReplicaState::Lost);
         nodes[0].check();
     }
 
@@ -1016,7 +1286,7 @@ mod tests {
         assert_eq!(nodes[1].peek(KEY.as_bytes()), Some(b"2".to_vec()));
         nodes[0].confirmed(&last);
         nodes[0].confirmed(&early);
-        assert!(nodes[0].renewal(9_999, vec![]).replicas[0].ready);
+        assert_eq!(state(&nodes[0], 9_999), ReplicaState::Ready);
         nodes[0].check();
     }
 

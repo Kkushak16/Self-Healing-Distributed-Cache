@@ -1,6 +1,6 @@
 # Contract
 
-What the cache promises, which failures it is designed to survive, and what it does not promise. Each promise names the check that tests it. P1 to P3 are tested now. P4, P5 and all repair of lost copies are still to be built.
+What the cache promises, which failures it is designed to survive, and what it does not promise. Each promise names the check that tests it. P1 to P4 are tested now. P5 is still to be built.
 
 ## Terms
 
@@ -16,7 +16,7 @@ What the cache promises, which failures it is designed to survive, and what it d
 | Failure | Expected behaviour |
 |---|---|
 | A node crashes | Its shards move to their replicas |
-| A node restarts with empty memory | It rejoins as a replica and copies the data (copying is not built yet) |
+| A node restarts with empty memory | It rejoins as a replica and copies the data. Then some shards move back to it |
 | The network splits | Only the side with a control majority can keep serving |
 | Messages are lost, delayed, repeated or reordered | No effect on the promises below |
 | A process pauses for seconds | It finds its lease expired and stops serving |
@@ -38,7 +38,7 @@ What the cache promises, which failures it is designed to survive, and what it d
 | P1 | At most one node holds the right to serve a shard at any moment | Checked after every step of the [simulation](../crates/core/tests/simulation.rs); [formal model](../model/lease.qnt) of the lease rules |
 | P2 | A failover loses only recent writes: those acknowledged within the last 3 seconds before the old primary stopped serving | The simulation compares each promoted copy with all confirmed writes; [real processes](../scripts/failover_test.py) are killed and paused |
 | P3 | A copy that is not up to date is never promoted. If no good copy exists, the shard restarts empty | Checked at every promotion in the simulation |
-| P4 | When faults stop, both copies of a shard become identical, ignoring expired keys | Later: checksum comparison at the end of each run |
+| P4 | When faults stop, both copies of a shard become identical, ignoring expired keys | Checksums of both copies of every shard at the end of each simulation; [real nodes](../scripts/failover_test.py) are killed one after the other |
 | P5 | Clients that use the fill commands start at most a configured number of database loads per second | Later: counted at a fake database |
 
 P2 relies on the replica being less than 1 second behind when the last lease was requested, plus the 2-second lease. See [Protocol](protocol.md#replication).

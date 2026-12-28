@@ -26,6 +26,8 @@ pub struct Assignment {
     pub born: u32,
     pub primary: Option<usize>,
     pub replica: Option<Replica>,
+    /// The primary must stop serving and send its last changes, so that the replica can take over.
+    pub moving: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
