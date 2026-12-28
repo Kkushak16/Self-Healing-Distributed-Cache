@@ -16,11 +16,11 @@ def main():
         direct = [redis.Redis(port=FIRST + n, protocol=2) for n in range(NODES)]
         for _ in range(600):
             try:
-                assert all(node.ping() for node in direct)
-                break
+                if all(node.execute_command("CLUSTER INFO")["cluster_state"] == "ok" for node in direct):
+                    break
             except redis.ConnectionError:
                 assert servers.poll() is None, "the cluster did not start"
-                time.sleep(0.2)
+            time.sleep(0.2)
         client = RedisCluster(startup_nodes=[ClusterNode("127.0.0.1", FIRST)], protocol=2)
         assert len(client.get_primaries()) == NODES
 

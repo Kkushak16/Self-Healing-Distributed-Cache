@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Kills and pauses nodes of real clusters and checks what clients see (pip install redis).
+Run `cargo build --release` first. Every scenario has its own cluster of 3 nodes."""
+import multiprocessing, os, shutil, signal, socket, subprocess, sys, tempfile, time
+
+import redis
+from redis.cluster import ClusterNode, RedisCluster
+from redis.crc import key_slot
+
+NODES, KEYS, FIRST = 3, 2000, 7431
+BINARY = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../target/release/cache-node")
+# A lease of 2 s, the leader's wait of 2.2 s, an election of up to 1 s, and slack for busy machines.
+LIMIT = 8
+
+
+def one_key_per_shard():
+    keys = {}
+    n = 0
+    while len(keys) < 64:
+        keys.setdefault(key_slot(b"shard:%d" % n) // 256, b"shard:%d" % n)
+        n += 1
+    return list(keys.values())
+
+
+def serving(node):
+    return node.execute_command("CLUSTER INFO")["cluster_state"] == "ok"
+
+
+class Cluster:
+    def __init__(self, first):
+        self.ports = [first + n for n in range(NODES)]
+        self.data = tempfile.mkdtemp()
+        nodes = ",".join(f"127.0.0.1:{port}" for port in self.ports)
+        self.commands = [
+            [BINARY, "--listen", f"127.0.0.1:{port}", "--nodes", nodes, "--memory-mb", "128"]
+            + ["--data-dir", f"{self.data}/{port}"]
+            for port in self.ports
+        ]
+        self.processes = [self.start(n) for n in range(NODES)]
+        self.direct = [redis.Redis(port=port, protocol=2, socket_timeout=0.3) for port in self.ports]
+        self.owner = {}
+
+    def start(self, n):
+        log = open(f"{self.data}/{self.ports[n]}.log", "a")
+        return subprocess.Popen(self.commands[n], stderr=log)
+
+    def wait(self, ready, limit=30):
+        end = time.monotonic() + limit
+        while time.monotonic() < end:
+            try:
+                if ready():
+                    return
+            except redis.RedisError:
+                pass
+            time.sleep(0.05)
+        for port in self.ports:
+            print(port, open(f"{self.data}/{port}.log").read(), file=sys.stderr)
+        raise AssertionError("the cluster is not ready")
+
+    def replicated(self):
+        info = [node.info() for node in self.direct]
+        return sum(int(i["primary_shards"]) for i in info) == 64 and all(
+            int(i["shards_without_ready_replica"]) == 0 and int(i["replication_log_bytes"]) == 0
+            for i in info
+        )
+
+    def set(self, key, value, skip):
+        """One attempt. Returns whether a node confirmed the write."""
+        node = self.owner.get(key, 0)
+        if node == skip:
+            node = (node + 1) % NODES
+        try:
+            return bool(self.direct[node].set(key, value))
+        except redis.exceptions.MovedError as moved:
+            self.owner[key] = moved.port - self.ports[0]
+        except redis.RedisError:
+            self.owner[key] = (node + 1) % NODES
+        return False
+
+    def stop(self):
+        for process in self.processes:
+            process.kill()
+            process.wait()
+        shutil.rmtree(self.data)
+
+
+def scenario(first, victim, how, results):
+    cluster = Cluster(first)
+    try:
+        cluster.wait(cluster.replicated)
+        client = RedisCluster(startup_nodes=[ClusterNode("127.0.0.1", first)], protocol=2)
+        for n in range(KEYS):
+            assert client.set(f"key:{n}", n)
+        shards = one_key_per_shard()
+        for key in shards:
+            assert client.set(key, "old")
+        cluster.wait(cluster.replicated)
+
+        # A connection from before the failure, as a client with an old map would have.
+        old = socket.create_connection(("127.0.0.1", cluster.ports[victim]))
+        start = time.monotonic()
+        cluster.processes[victim].send_signal(how)
+        waiting = set(shards)
+        while waiting:
+            assert time.monotonic() < start + LIMIT, f"{len(waiting)} shards take no writes"
+            waiting = {key for key in waiting if not cluster.set(key, "new", victim)}
+            time.sleep(0.01)
+        outage = time.monotonic() - start
+
+        if how == signal.SIGSTOP:
+            # These wait in the paused node, which then wakes up with its old data.
+            old.sendall(b"".join(b"*2\r\n$3\r\nGET\r\n$%d\r\n%s\r\n" % (len(k), k) for k in shards))
+            cluster.processes[victim].send_signal(signal.SIGCONT)
+            old.settimeout(1)
+            answer = b""
+            try:
+                while part := old.recv(65536):
+                    answer += part
+            except (TimeoutError, ConnectionResetError):
+                pass
+            assert b"old" not in answer, "a paused node served old data"
+        else:
+            cluster.processes[victim].wait()
+            cluster.processes[victim] = cluster.start(victim)
+        cluster.wait(lambda: serving(cluster.direct[victim]))
+
+        # A stock client that starts at a survivor finds every key that had reached the replica.
+        client = RedisCluster(
+            startup_nodes=[ClusterNode("127.0.0.1", cluster.ports[(victim + 1) % NODES])], protocol=2
+        )
+        lost = sum(client.get(f"key:{n}") != b"%d" % n for n in range(KEYS))
+        assert lost == 0, f"{lost} replicated keys were lost"
+        assert all(client.get(key) == b"new" for key in shards)
+        results.put((how.name, victim, outage))
+    finally:
+        cluster.stop()
+
+
+def restart(first, results):
+    """Every node stops. The control group must remember its map, and the data is gone."""
+    cluster = Cluster(first)
+    try:
+        cluster.wait(cluster.replicated)
+        assert RedisCluster(host="127.0.0.1", port=first, protocol=2).set("key", "old")
+        version = max(int(node.info()["map_version"]) for node in cluster.direct)
+        for process in cluster.processes:
+            process.kill()
+            process.wait()
+        start = time.monotonic()
+        cluster.processes = [cluster.start(n) for n in range(NODES)]
+        cluster.wait(cluster.replicated)
+        outage = time.monotonic() - start
+        assert min(int(node.info()["map_version"]) for node in cluster.direct) > version
+        client = RedisCluster(host="127.0.0.1", port=first, protocol=2)
+        assert client.get("key") is None and client.set("key", "new")
+        results.put(("SIGKILL", "0, 1 and 2", outage))
+    finally:
+        cluster.stop()
+
+
+def main():
+    results = multiprocessing.Queue()
+    # Any of the 3 nodes can lead the control group, so each one fails once.
+    for how in [signal.SIGKILL, signal.SIGSTOP]:
+        runs = [
+            multiprocessing.Process(target=scenario, args=(FIRST + 10 * victim, victim, how, results))
+            for victim in range(NODES)
+        ]
+        if how == signal.SIGKILL:
+            runs.append(multiprocessing.Process(target=restart, args=(FIRST + 10 * NODES, results)))
+        [run.start() for run in runs]
+        [run.join() for run in runs]
+        if any(run.exitcode for run in runs):
+            sys.exit("failover test failed")
+    for _ in range(2 * NODES + 1):
+        how, victim, outage = results.get()
+        print(f"{how} node {victim}: all shards took writes again after {outage:.1f} s")
+    print("failover test passed")
+
+
+if __name__ == "__main__":
+    main()

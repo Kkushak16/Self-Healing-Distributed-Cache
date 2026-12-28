@@ -8,7 +8,11 @@
 //! while there move to the main queue; the rest leave quickly, so a scan of one-time keys cannot
 //! push out popular ones. A "ghost" table remembers hashes of keys that left the small queue, and
 //! a key that returns while remembered goes straight to the main queue.
+//!
+//! **Journal.** A primary records every change, including evictions and removed expired keys. A
+//! replica of the same size that replays them holds the same entries, so it never needs to evict.
 
+use crate::resp;
 use std::hash::{DefaultHasher, Hasher};
 
 pub const NEVER: u64 = u64::MAX;
@@ -184,7 +188,12 @@ pub struct Shard {
     main: List,
     seed: u64,
     stats: Stats,
+    /// Changes since the caller last took them, or `None` if nobody needs them.
+    pub journal: Option<Vec<Change>>,
 }
+
+/// One change to a shard, written like a client command.
+pub type Change = Box<[u8]>;
 
 impl Shard {
     /// `seed` should be secret and random in production, so clients cannot choose colliding keys.
@@ -200,6 +209,7 @@ impl Shard {
             main: List::EMPTY,
             seed,
             stats: Stats::default(),
+            journal: None,
         }
     }
 
@@ -239,12 +249,25 @@ impl Shard {
             entry.uses += 1;
             self.store(at, &entry);
         }
-        Some(Pieces {
+        Some(self.value(at, &entry))
+    }
+
+    fn key(&self, at: u32, entry: &Entry) -> Pieces<'_> {
+        Pieces {
+            slots: &self.slots,
+            at,
+            offset: HEADER,
+            left: usize::from(entry.key_len),
+        }
+    }
+
+    fn value(&self, at: u32, entry: &Entry) -> Pieces<'_> {
+        Pieces {
             slots: &self.slots,
             at,
             offset: HEADER + usize::from(entry.key_len),
             left: entry.value_len as usize,
-        })
+        }
     }
 
     /// Returns the expiry time, or `NEVER`, without counting as a use.
@@ -259,9 +282,11 @@ impl Shard {
         };
         if expires_at <= now {
             self.remove(at);
+            self.record(&[b"D", key]);
         } else {
             entry.expires_at = expires_at;
             self.store(at, &entry);
+            self.record(&[b"E", key, &expires_at.to_le_bytes()]);
         }
         true
     }
@@ -272,6 +297,7 @@ impl Shard {
             return false;
         };
         self.remove(at);
+        self.record(&[b"D", key]);
         true
     }
 
@@ -299,6 +325,7 @@ impl Shard {
             None => (Queue::Small, 0),
         };
         if expires_at <= now {
+            self.record(&[b"D", key]);
             return Ok(());
         }
         while self.used_slots() + needed > self.total_slots() {
@@ -320,7 +347,46 @@ impl Shard {
         let at = self.write(&entry, key, value);
         self.buckets[bucket] = at;
         self.push(at, queue);
+        self.record(&[b"S", key, value, &expires_at.to_le_bytes()]);
         Ok(())
+    }
+
+    fn record(&mut self, parts: &[&[u8]]) {
+        if let Some(journal) = &mut self.journal {
+            let mut op = Vec::with_capacity(32 + parts.iter().map(|p| p.len() + 16).sum::<usize>());
+            resp::array(&mut op, parts.len());
+            parts.iter().for_each(|part| resp::bulk(&mut op, part));
+            journal.push(op.into());
+        }
+    }
+
+    /// Applies one change from the primary's journal, as read by `resp::parse`. Expired entries
+    /// stay until the primary removes them, so that both copies use the same memory.
+    pub fn replay(&mut self, op: &[&[u8]]) {
+        let time = |bytes: &[u8]| bytes.try_into().map(u64::from_le_bytes);
+        match op {
+            [b"S", key, value, at] => {
+                if let Ok(at) = time(at) {
+                    // Too large only if the nodes were given different amounts of memory.
+                    let _ = self.set(key, value, at, 0);
+                }
+            }
+            [b"E", key, at] => {
+                if let Ok(at) = time(at) {
+                    self.set_expiry(key, at, 0);
+                }
+            }
+            [b"D", key] => {
+                self.delete(key, 0);
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads a value without counting as a use.
+    pub fn peek(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let (at, entry) = self.find(key, self.hash(key))?;
+        Some(self.value(at, &entry).collect::<Vec<_>>().concat())
     }
 
     /// Fills free slots with an entry. The caller has made sure that there are enough.
@@ -401,12 +467,7 @@ impl Shard {
 
     fn has_key(&self, at: u32, entry: &Entry, key: &[u8]) -> bool {
         let mut rest = key;
-        let mut stored = Pieces {
-            slots: &self.slots,
-            at,
-            offset: HEADER,
-            left: usize::from(entry.key_len),
-        };
+        let mut stored = self.key(at, entry);
         stored.len() == key.len()
             && stored.all(|piece| {
                 let (start, after) = rest.split_at(piece.len());
@@ -422,6 +483,7 @@ impl Shard {
         let found = self.find(key, self.hash(key))?;
         if found.1.expires_at <= now {
             self.remove(found.0);
+            self.record(&[b"D", key]);
             return None;
         }
         Some(found)
@@ -439,7 +501,7 @@ impl Shard {
         };
         let entry = self.load(at);
         if entry.expires_at <= now {
-            self.remove(at);
+            self.discard(at, &entry);
         } else if from_small && entry.uses > 1 {
             self.move_to_main(at, 0);
         } else if !from_small && entry.uses > 0 {
@@ -453,9 +515,17 @@ impl Shard {
                     time: self.ghost_clock,
                 };
             }
-            self.remove(at);
+            self.discard(at, &entry);
             self.stats.evictions += 1;
         }
+    }
+
+    fn discard(&mut self, at: u32, entry: &Entry) {
+        if self.journal.is_some() {
+            let key = self.key(at, entry).collect::<Vec<_>>().concat();
+            self.record(&[b"D", &key]);
+        }
+        self.remove(at);
     }
 
     fn move_to_main(&mut self, at: u32, uses: u8) {
@@ -715,7 +785,49 @@ mod tests {
         }
     }
 
+    /// Every entry with its value and expiry time.
+    fn entries(shard: &Shard) -> BTreeMap<Vec<u8>, (Vec<u8>, u64)> {
+        let mut entries = BTreeMap::new();
+        for mut at in [shard.small.head, shard.main.head] {
+            while at != NIL {
+                let entry = shard.load(at);
+                let key = shard.key(at, &entry).collect::<Vec<_>>().concat();
+                let value = shard.value(at, &entry).collect::<Vec<_>>().concat();
+                entries.insert(key, (value, entry.expires_at));
+                at = entry.next;
+            }
+        }
+        entries
+    }
+
     proptest! {
+        #[test]
+        fn a_replica_that_replays_the_journal_is_identical(ops in prop::collection::vec(op(), 0..300)) {
+            let memory = 10 * memory_for(0);
+            let (mut primary, mut replica) = (Shard::new(memory, 1), Shard::new(memory, 2));
+            primary.journal = Some(Vec::new());
+            let mut now = 1000;
+            for op in ops {
+                match op {
+                    Op::Get(k) => { primary.get(&[k], now); }
+                    Op::Set(k, len, ttl) => {
+                        let at = ttl.map_or(NEVER, |ttl| now + ttl);
+                        primary.set(&[k], &vec![k; len], at, now).unwrap();
+                    }
+                    Op::Delete(k) => { primary.delete(&[k], now); }
+                    Op::Expire(k, ttl) => { primary.set_expiry(&[k], now + ttl, now); }
+                    Op::Wait(ms) => now += ms,
+                }
+                for op in primary.journal.replace(Vec::new()).unwrap() {
+                    replica.replay(&resp::parse(&op).unwrap().unwrap().args);
+                }
+                replica.check();
+                prop_assert_eq!(entries(&primary), entries(&replica));
+                prop_assert_eq!(primary.used(), replica.used());
+                prop_assert_eq!(replica.stats().evictions, 0);
+            }
+        }
+
         #[test]
         fn matches_a_plain_map_when_nothing_is_evicted(ops in prop::collection::vec(op(), 0..300)) {
             compare_with_model(ops, 1 << 20, false);

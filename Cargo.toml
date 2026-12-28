@@ -14,3 +14,7 @@ unsafe_code = "forbid"
 # A panic must kill the node. The cluster then fails over, instead of one broken shard limping on.
 [profile.release]
 panic = "abort"
+
+# The simulation runs millions of steps.
+[profile.test]
+opt-level = 2

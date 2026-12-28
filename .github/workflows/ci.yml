@@ -40,3 +40,13 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq redis-tools
       - run: python3 -m venv ~/venv && ~/venv/bin/pip install -q redis==8.2.1
       - run: ~/venv/bin/python scripts/cluster_test.py
+      - run: ~/venv/bin/python scripts/failover_test.py
+  model:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: npm install --no-save @informalsystems/quint@0.35.1
+      - run: npx quint run model/lease.qnt --main=safe --invariant=onePrimary --max-steps=40 --max-samples=100000
+      # The check must be able to fail, and the shard must be able to move.
+      - run: npx quint run model/lease.qnt --main=hasty --invariant=onePrimary --max-steps=40 --max-samples=100000 | tee out; grep -q violation out
+      - run: npx quint run model/lease.qnt --main=safe --no-invariant --observation=moved --max-steps=40 --max-samples=100000

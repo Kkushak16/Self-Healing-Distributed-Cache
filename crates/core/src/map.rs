@@ -1,17 +1,74 @@
 //! Which node serves which slot, and how clients are told.
-//!
-//! The map is fixed for now: every node is started with the same list of nodes and works out the
-//! same answer. Replicas, epochs and changes at run time come with the control group.
 
 use crate::resp;
 use crate::slot::{SHARDS, SLOTS_PER_SHARD};
-use std::ops::Range;
+use serde::{Deserialize, Serialize};
 use std::str::FromStr;
+
+/// Nodes talk to each other on their client port plus this, as in Redis Cluster.
+pub const PEER_PORT_OFFSET: u16 = 10_000;
+
+/// The shard map. The control group agrees on each version of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardMap {
+    /// Goes up by one with every change.
+    pub version: u64,
+    /// The run ID of each node that is part of the cluster now, or 0.
+    pub runs: Vec<u64>,
+    pub shards: Vec<Assignment>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assignment {
+    /// Goes up by one with every new primary.
+    pub epoch: u32,
+    /// The epoch in which the shard last started empty.
+    pub born: u32,
+    pub primary: Option<usize>,
+    pub replica: Option<Replica>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Replica {
+    pub node: usize,
+    /// The map version that chose this replica. It tells apart two assignments of one node, between
+    /// which the node may have dropped its copy.
+    pub since: u64,
+    /// Whether it may be promoted.
+    pub ready: bool,
+}
+
+impl ShardMap {
+    pub fn empty(nodes: usize) -> Self {
+        Self {
+            version: 0,
+            runs: vec![0; nodes],
+            shards: vec![Assignment::default(); usize::from(SHARDS)],
+        }
+    }
+
+    /// The slots a node serves, as first and last slot of each unbroken range.
+    fn ranges(&self, node: usize) -> Vec<(u16, u16)> {
+        let mut ranges: Vec<(u16, u16)> = Vec::new();
+        for (shard, assignment) in (0..SHARDS).zip(&self.shards) {
+            if assignment.primary != Some(node) {
+                continue;
+            }
+            let first = shard * SLOTS_PER_SHARD;
+            let last = first + (SLOTS_PER_SHARD - 1);
+            match ranges.last_mut() {
+                Some(range) if range.1 + 1 == first => range.1 = last,
+                _ => ranges.push((first, last)),
+            }
+        }
+        ranges
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Node {
-    host: String,
-    port: u16,
+    pub host: String,
+    pub port: u16,
 }
 
 impl FromStr for Node {
@@ -35,12 +92,11 @@ impl FromStr for Node {
     }
 }
 
+/// The addresses of all nodes. Fixed at start and the same on every node.
 #[derive(Debug, Clone)]
-pub struct ShardMap {
-    nodes: Vec<Node>,
-}
+pub struct Nodes(Vec<Node>);
 
-impl ShardMap {
+impl Nodes {
     pub fn new(nodes: Vec<Node>) -> Result<Self, String> {
         if nodes.is_empty() || nodes.len() > usize::from(SHARDS) {
             return Err(format!("a cluster has 1 to {SHARDS} nodes"));
@@ -49,41 +105,36 @@ impl ShardMap {
             let Node { host, port } = &nodes[twice];
             return Err(format!("{host}:{port} is listed twice"));
         }
-        Ok(Self { nodes })
+        Ok(Self(nodes))
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn get(&self, node: usize) -> &Node {
+        &self.0[node]
     }
 
     pub fn position(&self, node: &Node) -> Option<usize> {
-        self.nodes.iter().position(|other| other == node)
-    }
-
-    pub fn owner(&self, shard: u16) -> usize {
-        usize::from(shard) * self.nodes.len() / usize::from(SHARDS)
-    }
-
-    /// The most shards any node serves. Nodes differ by at most one.
-    pub fn most_shards(&self) -> usize {
-        usize::from(SHARDS).div_ceil(self.nodes.len())
-    }
-
-    /// The slots of a node, which are always next to each other.
-    fn slots(&self, node: usize) -> Range<u16> {
-        let first_shard = |node: usize| (node * usize::from(SHARDS)).div_ceil(self.nodes.len());
-        let slot = |node| first_shard(node) as u16 * SLOTS_PER_SHARD;
-        slot(node)..slot(node + 1)
+        self.0.iter().position(|other| other == node)
     }
 
     pub fn write_moved(&self, slot: u16, owner: usize, out: &mut Vec<u8>) {
-        let Node { host, port } = &self.nodes[owner];
+        let Node { host, port } = &self.0[owner];
         out.extend_from_slice(format!("-MOVED {slot} {host}:{port}\r\n").as_bytes());
     }
 
-    pub fn write_slots(&self, out: &mut Vec<u8>) {
-        resp::array(out, self.nodes.len());
-        for (i, node) in self.nodes.iter().enumerate() {
-            let slots = self.slots(i);
+    pub fn write_slots(&self, map: &ShardMap, out: &mut Vec<u8>) {
+        let nodes = self.0.iter().enumerate();
+        let ranges: Vec<_> = nodes
+            .flat_map(|(i, node)| map.ranges(i).into_iter().map(move |range| (i, node, range)))
+            .collect();
+        resp::array(out, ranges.len());
+        for (i, node, (first, last)) in ranges {
             resp::array(out, 3);
-            resp::integer(out, slots.start.into());
-            resp::integer(out, (slots.end - 1).into());
+            resp::integer(out, first.into());
+            resp::integer(out, last.into());
             resp::array(out, 4);
             resp::bulk(out, node.host.as_bytes());
             resp::integer(out, node.port.into());
@@ -92,24 +143,27 @@ impl ShardMap {
         }
     }
 
-    pub fn write_shards(&self, out: &mut Vec<u8>) {
-        resp::array(out, self.nodes.len());
-        for (i, node) in self.nodes.iter().enumerate() {
-            let slots = self.slots(i);
+    pub fn write_shards(&self, map: &ShardMap, out: &mut Vec<u8>) {
+        resp::array(out, self.0.len());
+        for (i, node) in self.0.iter().enumerate() {
+            let ranges = map.ranges(i);
             resp::array(out, 4);
             resp::bulk(out, b"slots");
-            resp::array(out, 2);
-            resp::integer(out, slots.start.into());
-            resp::integer(out, (slots.end - 1).into());
+            resp::array(out, ranges.len() * 2);
+            for (first, last) in ranges {
+                resp::integer(out, first.into());
+                resp::integer(out, last.into());
+            }
             resp::bulk(out, b"nodes");
             resp::array(out, 1);
             resp::array(out, 14);
+            let health = if map.runs[i] == 0 { "fail" } else { "online" };
             for (name, value) in [
                 ("id", id(i).as_str()),
                 ("ip", &node.host),
                 ("endpoint", &node.host),
                 ("role", "master"),
-                ("health", "online"),
+                ("health", health),
             ] {
                 resp::bulk(out, name.as_bytes());
                 resp::bulk(out, value.as_bytes());
@@ -121,26 +175,45 @@ impl ShardMap {
         }
     }
 
-    /// The text of `CLUSTER NODES`, as seen by node `me`.
-    pub fn nodes_text(&self, me: usize) -> String {
-        let line = |(i, Node { host, port }): (usize, &Node)| {
-            let (id, slots) = (id(i), self.slots(i));
-            let flags = if i == me { "myself,master" } else { "master" };
-            let last = slots.end - 1;
-            format!(
-                "{id} {host}:{port}@0 {flags} - 0 0 0 connected {}-{last}\n",
-                slots.start
-            )
-        };
-        self.nodes.iter().enumerate().map(line).collect()
+    /// The text of `CLUSTER NODES`, as seen by node `me`. Every node is shown as a master, because
+    /// this format cannot say that a node is primary for some shards and replica for others.
+    pub fn nodes_text(&self, map: &ShardMap, me: usize) -> String {
+        let mut text = String::new();
+        for (i, Node { host, port }) in self.0.iter().enumerate() {
+            let myself = if i == me { "myself," } else { "" };
+            let (failed, link) = if map.runs[i] == 0 {
+                (",fail", "disconnected")
+            } else {
+                ("", "connected")
+            };
+            let (id, peer_port) = (id(i), u32::from(*port) + u32::from(PEER_PORT_OFFSET));
+            text += &format!(
+                "{id} {host}:{port}@{peer_port} {myself}master{failed} - 0 0 {} {link}",
+                map.version
+            );
+            for (first, last) in map.ranges(i) {
+                text += &format!(" {first}-{last}");
+            }
+            text += "\n";
+        }
+        text
     }
 
-    pub fn info_text(&self) -> String {
-        let (slots, nodes) = (SHARDS * SLOTS_PER_SHARD, self.nodes.len());
+    /// The text of `CLUSTER INFO`. `leased` tells whether this node may serve clients.
+    pub fn info_text(&self, map: &ShardMap, leased: bool) -> String {
+        let served = map.shards.iter().filter(|a| a.primary.is_some()).count();
+        let slots = served * usize::from(SLOTS_PER_SHARD);
+        let ok = leased && served == usize::from(SHARDS);
+        let size = (0..self.0.len())
+            .filter(|&i| !map.ranges(i).is_empty())
+            .count();
         format!(
-            "cluster_enabled:1\r\ncluster_state:ok\r\ncluster_slots_assigned:{slots}\r\n\
+            "cluster_enabled:1\r\ncluster_state:{}\r\ncluster_slots_assigned:{slots}\r\n\
              cluster_slots_ok:{slots}\r\ncluster_slots_pfail:0\r\ncluster_slots_fail:0\r\n\
-             cluster_known_nodes:{nodes}\r\ncluster_size:{nodes}\r\n"
+             cluster_known_nodes:{}\r\ncluster_size:{size}\r\ncluster_current_epoch:{}\r\n",
+            if ok { "ok" } else { "fail" },
+            self.0.len(),
+            map.version
         )
     }
 }
@@ -154,30 +227,14 @@ pub fn id(node: usize) -> String {
 mod tests {
     use super::*;
 
-    fn map(count: usize) -> ShardMap {
-        let nodes = (0..count).map(|i| format!("10.0.0.1:{}", 7000 + i).parse().unwrap());
-        ShardMap::new(nodes.collect()).unwrap()
-    }
-
     #[test]
-    fn slot_ranges_match_owners_for_every_cluster_size() {
-        for count in 1..=usize::from(SHARDS) {
-            let map = map(count);
-            let mut next = 0;
-            for node in 0..count {
-                let slots = map.slots(node);
-                assert_eq!(slots.start, next, "no gap and no overlap");
-                assert!(
-                    slots
-                        .clone()
-                        .all(|s| map.owner(s / SLOTS_PER_SHARD) == node)
-                );
-                let shards = slots.len() / usize::from(SLOTS_PER_SHARD);
-                assert!([map.most_shards(), map.most_shards() - 1].contains(&shards));
-                next = slots.end;
-            }
-            assert_eq!(next, SHARDS * SLOTS_PER_SHARD);
+    fn neighbouring_shards_become_one_range() {
+        let mut map = ShardMap::empty(2);
+        for shard in [0, 1, 3, 63] {
+            map.shards[shard].primary = Some(1);
         }
+        assert_eq!(map.ranges(1), [(0, 511), (768, 1023), (16128, 16383)]);
+        assert_eq!(map.ranges(0), []);
     }
 
     #[test]
@@ -196,7 +253,7 @@ mod tests {
         }
         let node: Node = "[::1]:7000".parse().unwrap();
         assert_eq!((node.host.as_str(), node.port), ("::1", 7000));
-        assert!(ShardMap::new(vec![]).is_err());
-        assert!(ShardMap::new(vec![node.clone(), node]).is_err());
+        assert!(Nodes::new(vec![]).is_err());
+        assert!(Nodes::new(vec![node.clone(), node]).is_err());
     }
 }

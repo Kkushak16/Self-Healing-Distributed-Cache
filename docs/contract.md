@@ -1,6 +1,6 @@
 # Contract
 
-What the cache promises, which failures it is designed to survive, and what it does not promise. Nothing here is proven yet. Each promise names the check that will test it.
+What the cache promises, which failures it is designed to survive, and what it does not promise. Each promise names the check that tests it. P1 to P3 are tested now. P4, P5 and all repair of lost copies are still to be built.
 
 ## Terms
 
@@ -16,29 +16,30 @@ What the cache promises, which failures it is designed to survive, and what it d
 | Failure | Expected behaviour |
 |---|---|
 | A node crashes | Its shards move to their replicas |
-| A node restarts with empty memory | It rejoins as a replica and copies the data |
+| A node restarts with empty memory | It rejoins as a replica and copies the data (copying is not built yet) |
 | The network splits | Only the side with a control majority can keep serving |
 | Messages are lost, delayed, repeated or reordered | No effect on the promises below |
 | A process pauses for seconds | It finds its lease expired and stops serving |
-| A node is slow but alive | Reported as degraded, then its shards are moved |
+| A node is slow but alive | Reported as degraded, then its shards are moved (not built yet) |
 | The control leader fails | A new leader is elected; serving continues if this takes less than the remaining lease time |
 
 ## Assumptions
 
 - Clocks used for leases drift by at most 4.7% each. Clocks do not need to agree on the time of day for safety.
 - The lease clock keeps running while a machine is suspended. On Linux this means `CLOCK_BOOTTIME`, because `CLOCK_MONOTONIC` stops.
+- The first three nodes keep their `--data-dir`. If one of them loses it, it must not come back at the same address while the cluster is in use.
 - Nodes are not malicious, and the network between them is private. There is no authentication or encryption. Do not expose a node to the internet.
 - The application has a database that holds the true data.
 
 ## Promises
 
-| # | Promise | How it will be checked |
+| # | Promise | How it is checked |
 |---|---|---|
-| P1 | At most one node holds the right to serve a shard at any moment | Checked after every simulation step; formal model of the lease rules |
-| P2 | A failover loses only recent writes: those acknowledged within the last 3 seconds before the old primary stopped serving | Recorded client history compared with the state after failover |
-| P3 | A copy that is not up to date is never promoted. If no good copy exists, the shard restarts empty | Checked at every promotion |
-| P4 | When faults stop, both copies of a shard become identical, ignoring expired keys | Checksum comparison at the end of each run |
-| P5 | Clients that use the fill commands start at most a configured number of database loads per second | Counted at a fake database |
+| P1 | At most one node holds the right to serve a shard at any moment | Checked after every step of the [simulation](../crates/core/tests/simulation.rs); [formal model](../model/lease.qnt) of the lease rules |
+| P2 | A failover loses only recent writes: those acknowledged within the last 3 seconds before the old primary stopped serving | The simulation compares each promoted copy with all confirmed writes; [real processes](../scripts/failover_test.py) are killed and paused |
+| P3 | A copy that is not up to date is never promoted. If no good copy exists, the shard restarts empty | Checked at every promotion in the simulation |
+| P4 | When faults stop, both copies of a shard become identical, ignoring expired keys | Later: checksum comparison at the end of each run |
+| P5 | Clients that use the fill commands start at most a configured number of database loads per second | Later: counted at a fake database |
 
 P2 relies on the replica being less than 1 second behind when the last lease was requested, plus the 2-second lease. See [Protocol](protocol.md#replication).
 

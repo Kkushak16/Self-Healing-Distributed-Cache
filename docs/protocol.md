@@ -1,6 +1,6 @@
 # Protocol
 
-Draft 0.1. The numbers are starting values and will be tuned with measurements. Built so far: the data, cluster and connection commands, and `MOVED` from a map that is fixed at start. The rest is design; see the README.
+Draft 0.1. The numbers are starting values and will be tuned with measurements. Not built yet: the fill commands, planned moves, slow-node reports, and everything under "Rejoin and repair".
 
 ## Clients
 
@@ -23,7 +23,7 @@ Clients speak RESP2, the Redis protocol, and find nodes the way Redis Cluster cl
 
 `COMMAND` lists only the commands that name keys. Some clients read it to find the key in a command.
 
-**Fixed map:** until the control group exists, every node is started with the same list of `n` nodes. Node `shard * n / 64`, rounded down and counted from 0, serves the shard, so each node has one range of slots. A node's ID is its position in the list, counted from 1, as 40 hexadecimal digits.
+Every node is started with the same list of nodes. A node's ID is its position in the list, counted from 1, as 40 hexadecimal digits. `CLUSTER SLOTS` lists only primaries, because replicas serve no reads. `CLUSTER NODES` calls every node a master, because each one can be primary for some shards and replica for others.
 
 Limits: keys up to 1 KiB, values up to 1 MiB. The server checks lengths before it allocates memory.
 
@@ -41,24 +41,33 @@ A token lasts 10 seconds. Each node limits how many tokens it issues per second,
 
 ## Control group
 
-Three nodes run Raft and store one small state: the shard map. For each shard it holds the primary, the replica, whether the replica is `ready` or `syncing`, and the epoch. The map has a version that only goes up.
+The first three nodes of the list run Raft (`openraft`) and store one small state: the shard map. For each shard it holds the primary, the epoch, the replica, whether the replica is `ready` or `syncing`, and `since`: the map version that chose this replica. The map has a version that only goes up.
+
+Every change is a complete new map. It is applied only if its version is exactly one higher than the current one, and if the leader that proposed it still leads in the same Raft term. So a decision based on an outdated map has no effect.
+
+The three nodes keep their Raft log and vote on disk, in `--data-dir`. A node that loses this directory could vote twice in one term, so it must not return under the same address while the cluster is in use.
 
 Each process picks a random **run ID** when it starts. The control group treats a new run ID as a new, empty node, even if the address is the same.
+
+**First placement:** a new cluster waits until all nodes have joined, or 10 seconds. Then each node gets one range of slots, and replicas are spread evenly over the other nodes.
 
 ### Leases
 
 One lease covers a whole node. Values: lease 2 s, renewal every 500 ms, control wait 2.2 s.
 
-1. A node notes its clock as `t0` and sends a renewal request.
+1. A node notes its clock as `t0` and sends a renewal request to all three control nodes. Only the leader answers.
 2. The control leader confirms with a majority that it is still the leader. The confirmation must start after the request arrives.
 3. The leader replies with the current shard map and notes its own clock as the last grant time.
 4. The node's lease is valid until `t0 + 2 s` on its own clock.
 
-A node serves a shard only if its lease is valid **and** the newest map it has seen names it, with its current run ID, as primary. It checks this for every command.
+A node serves a shard only if its lease is valid **and** the newest map it has seen names it, with its current run ID, as primary. It learns the map before it extends the lease, so a shard that moved away stops first.
+
+It reads the lease before each batch of commands and checks it again just before it sends the replies. If the lease ran out in between, for example because the process was suspended, it closes the connection instead. The client then knows that the outcome is unknown.
 
 **Why this is safe**
 
 - The node counts from before it sent the request. The leader counts from after it granted it. So the node always stops first, as long as clock drift stays within bounds: `2.2 / (1 + d) >= 2.0 / (1 - d)` holds for `d` up to 4.7%.
+- While a new map is being committed, the leader grants no lease, because the reply would carry the old map.
 - Step 2 stops a replaced leader from granting leases that the new leader does not know about.
 - A new leader does not know the last grant times. It waits 2.2 s after its election before it takes a shard from any node. It can renew existing leases at once.
 
@@ -68,7 +77,9 @@ A node serves a shard only if its lease is valid **and** the newest map it has s
 2. For each shard the node owned, the leader commits a new map with the epoch raised by one:
    - If the replica is `ready` and is renewing its own lease, it becomes primary.
    - Otherwise a healthy node becomes primary with an **empty** shard. An empty shard causes misses; an outdated copy would return old values.
-3. The leader pushes the new map to all nodes. Clients learn it from `MOVED` or `CLUSTER SLOTS`.
+3. The control nodes learn the new map through Raft, and the others with their next renewal, at most 500 ms later. Clients learn it from `MOVED` or `CLUSTER SLOTS`.
+
+The new primary then needs a new replica. Until repair is built, that replica stays `syncing` unless the shard was empty, so a second failure can empty the shard.
 
 ### Planned moves
 
@@ -81,20 +92,21 @@ Losing a lease already detects a dead primary. SWIM covers what leases cannot se
 - which replicas are dead and need replacing
 - a primary that can reach the control group but not the other nodes
 
-Each node probes one random member every 500 ms. After 200 ms without a reply it asks three others to probe. If they also fail, it marks the member as suspect and spreads that by gossip. A suspected member can clear itself by raising its incarnation number.
+Each node probes one random member every 500 ms. After 200 ms without a reply it asks three others to probe. If they also fail, it marks the member as suspect. Every message carries what its sender believes about all nodes, which is small enough for one packet. A suspected member can clear itself by raising its incarnation number. After 2 seconds without that, it is considered dead.
 
-SWIM never changes ownership. It only reports to the control leader. The leader may then refuse to renew a node's lease, which starts a normal failover.
+SWIM never changes ownership. Each node sends its list of dead nodes with its renewals. If most of the other live nodes call a node dead, the leader stops renewing its lease, which starts a normal failover. If half the cluster or more is accused, the probes themselves are the likely problem, and the leader ignores them.
 
-**Slow nodes:** nodes also report the latency and error rate of real requests, because a node can answer probes while its requests hang.
+**Slow nodes** (not built yet)**:** nodes also report the latency and error rate of real requests, because a node can answer probes while its requests hang.
 
 ## Replication
 
-Each shard has a log of writes. The primary gives each write the next offset, applies it, replies to the client, and then sends `(shard, epoch, offset, operation)` to the replica. The pair `(epoch, offset)` is the version of the entry.
+Each shard has a log of writes. The primary gives each write the next offset, applies it, replies to the client, and then sends it to the replica with the shard, epoch, `since` and offset. The pair `(epoch, offset)` is the version of the entry. Only one batch per pair of nodes is on the way at a time, so a slow replica gets larger batches, not more of them.
 
-- A replica rejects messages with an older epoch. The sender then stops acting as primary for that shard.
+- A replica ignores messages with another epoch or `since`. If its own epoch is newer, it says so, and the sender stops acting as primary for that shard.
 - Operations carry absolute expiry times, never durations.
-- When the primary evicts a key, it logs a delete, so both copies stay the same. Expiry is not logged, because both copies know the expiry time.
-- Each shard has a fixed memory pool that is the same size on every node, so a replica always has room for what its primary holds.
+- When the primary evicts a key or frees an expired one, it logs a delete. The replica never evicts or expires by itself. It does exactly what the log says, so both copies use the same slots.
+- Each shard has a fixed memory pool that is the same size on every node, so a replica always has room for what its primary holds. With `n` nodes, each one has room for `128 / (n - 1)` copies, at most 64: all shards twice, with one node gone.
+- One eighth of a node's memory, and at least 4 MiB, is for changes that wait for a replica. If this is full, the primary gives up the replica that would need more. That replica counts as `syncing` until it is repaired.
 
 **Lag limit:** with every renewal, a primary lists the replicas that have not confirmed all writes older than 1 second. The leader marks them as `syncing` before it grants the lease. This gives the bound in promise P2: a promoted replica was at most 1 second behind when the last lease was requested, and the old primary served for at most 2 seconds after that.
 
