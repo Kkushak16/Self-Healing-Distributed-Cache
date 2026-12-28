@@ -1,6 +1,6 @@
 # Protocol
 
-Draft 0.1. The numbers are starting values and will be tuned with measurements.
+Draft 0.1. The numbers are starting values and will be tuned with measurements. Only the data and connection commands of a single node are built so far; see the README.
 
 ## Clients
 
@@ -90,7 +90,7 @@ Each shard has a log of writes. The primary gives each write the next offset, ap
 - A replica rejects messages with an older epoch. The sender then stops acting as primary for that shard.
 - Operations carry absolute expiry times, never durations.
 - When the primary evicts a key, it logs a delete, so both copies stay the same. Expiry is not logged, because both copies know the expiry time.
-- Each shard has a fixed memory budget that is the same on every node, so a replica always has room for what its primary holds.
+- Each shard has a fixed memory pool that is the same size on every node, so a replica always has room for what its primary holds.
 
 **Lag limit:** with every renewal, a primary lists the replicas that have not confirmed all writes older than 1 second. The leader marks them as `syncing` before it grants the lease. This gives the bound in promise P2: a promoted replica was at most 1 second behind when the last lease was requested, and the old primary served for at most 2 seconds after that.
 
