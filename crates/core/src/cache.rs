@@ -1,13 +1,25 @@
-//! Runs client commands against the 64 shards of one node.
+//! Runs client commands against the shards that one node serves.
 
+use crate::map::{self, ShardMap};
 use crate::resp;
 use crate::slot::{SHARDS, shard_of, slot_of};
 use crate::store::{NEVER, Shard, Stats, memory_for};
 use std::sync::{Mutex, MutexGuard};
 
 pub const MAX_KEY: usize = 1024;
-/// Below this, the largest allowed value would not fit in a shard.
-pub const MIN_MEMORY: usize = SHARDS as usize * memory_for(MAX_KEY + resp::MAX_BULK);
+
+/// Commands that name keys: name, number of arguments as Redis counts them, flag, position of the
+/// last key. Cluster clients read this to learn which node to ask.
+const KEY_COMMANDS: [(&str, i64, &str, i64); 8] = [
+    ("get", 2, "readonly", 1),
+    ("set", -3, "write", 1),
+    ("del", -2, "write", -1),
+    ("exists", -2, "readonly", -1),
+    ("ttl", 2, "readonly", 1),
+    ("pttl", 2, "readonly", 1),
+    ("expire", 3, "write", 1),
+    ("pexpire", 3, "write", 1),
+];
 
 const WRONG_ARGS: &str = "ERR wrong number of arguments";
 const SYNTAX: &str = "ERR syntax error";
@@ -15,21 +27,41 @@ const NOT_INTEGER: &str = "ERR value is not an integer or out of range";
 const BAD_EXPIRY: &str = "ERR invalid expire time";
 
 pub struct Cache {
-    shards: Vec<Mutex<Shard>>,
+    map: ShardMap,
+    me: usize,
+    /// `None` for shards that another node serves.
+    shards: Vec<Option<Mutex<Shard>>>,
     memory: usize,
 }
 
-type Outcome = Result<(), &'static str>;
+enum Failure {
+    Message(&'static str),
+    Moved { slot: u16, owner: usize },
+}
+
+impl From<&'static str> for Failure {
+    fn from(message: &'static str) -> Self {
+        Self::Message(message)
+    }
+}
 
 impl Cache {
-    pub fn new(memory: usize, seed: u64) -> Self {
-        let budget = memory / usize::from(SHARDS);
+    /// Creates node `me` of the cluster. Shards are the same size on every node with the same
+    /// `memory`.
+    pub fn new(map: ShardMap, me: usize, memory: usize, seed: u64) -> Self {
+        let each = memory / map.most_shards();
+        let shard = |shard| (map.owner(shard) == me).then(|| Mutex::new(Shard::new(each, seed)));
         Self {
-            shards: (0..SHARDS)
-                .map(|_| Mutex::new(Shard::new(budget, seed)))
-                .collect(),
+            shards: (0..SHARDS).map(shard).collect(),
+            map,
+            me,
             memory,
         }
+    }
+
+    /// With less memory, the largest allowed value would not fit in a shard.
+    pub fn min_memory(map: &ShardMap) -> usize {
+        map.most_shards() * memory_for(MAX_KEY + resp::MAX_BULK)
     }
 
     /// Runs one command and appends exactly one reply to `out`. An empty command gets no reply.
@@ -37,16 +69,18 @@ impl Cache {
         let Some((name, args)) = args.split_first() else {
             return;
         };
-        if let Err(message) = self.run(name, args, now, out) {
-            resp::error(out, message);
+        match self.run(name, args, now, out) {
+            Ok(()) => {}
+            Err(Failure::Message(message)) => resp::error(out, message),
+            Err(Failure::Moved { slot, owner }) => self.map.write_moved(slot, owner, out),
         }
     }
 
     /// Must not write to `out` before returning an error.
-    fn run(&self, name: &[u8], args: &[&[u8]], now: u64, out: &mut Vec<u8>) -> Outcome {
+    fn run(&self, name: &[u8], args: &[&[u8]], now: u64, out: &mut Vec<u8>) -> Result<(), Failure> {
         let mut upper = [0; 8];
         let Some(upper) = upper.get_mut(..name.len()) else {
-            return Err("ERR unknown command");
+            return Err("ERR unknown command".into());
         };
         upper.copy_from_slice(name);
         upper.make_ascii_uppercase();
@@ -94,53 +128,75 @@ impl Cache {
             (b"CLUSTER", [sub, key]) if sub.eq_ignore_ascii_case(b"KEYSLOT") => {
                 resp::integer(out, i64::from(slot_of(key)));
             }
+            (b"CLUSTER", [sub]) => match sub.to_ascii_uppercase().as_slice() {
+                b"SLOTS" => self.map.write_slots(out),
+                b"SHARDS" => self.map.write_shards(out),
+                b"NODES" => resp::bulk(out, self.map.nodes_text(self.me).as_bytes()),
+                b"INFO" => resp::bulk(out, self.map.info_text().as_bytes()),
+                b"MYID" => resp::bulk(out, map::id(self.me).as_bytes()),
+                _ => return Err("ERR unknown subcommand".into()),
+            },
             (b"PING", []) => resp::simple(out, "PONG"),
             (b"PING", [message]) => resp::bulk(out, message),
             (b"HELLO", []) => hello(out),
             (b"HELLO", [version]) if *version == b"2" => hello(out),
-            (b"HELLO", [_]) => return Err("NOPROTO unsupported protocol version"),
-            (b"HELLO", _) => return Err(SYNTAX),
+            (b"HELLO", [_]) => return Err("NOPROTO unsupported protocol version".into()),
+            (b"HELLO", _) => return Err(SYNTAX.into()),
             (b"CLIENT", [sub, _, _]) if sub.eq_ignore_ascii_case(b"SETINFO") => {
                 resp::simple(out, "OK");
             }
             (b"CLIENT" | b"CLUSTER", [_, ..]) => {
-                return Err("ERR unknown subcommand or wrong number of arguments");
+                return Err("ERR unknown subcommand or wrong number of arguments".into());
             }
-            // Clients use this for command hints and accept an empty list.
+            (b"COMMAND", []) => {
+                resp::array(out, KEY_COMMANDS.len());
+                for (name, arity, flag, last_key) in KEY_COMMANDS {
+                    resp::array(out, 6);
+                    resp::bulk(out, name.as_bytes());
+                    resp::integer(out, arity);
+                    resp::array(out, 1);
+                    resp::simple(out, flag);
+                    for position in [1, last_key, 1] {
+                        resp::integer(out, position);
+                    }
+                }
+            }
+            // Help texts for redis-cli, which accepts an empty list.
             (b"COMMAND", _) => resp::array(out, 0),
             (b"INFO", _) => resp::bulk(out, self.info().as_bytes()),
             (
                 b"GET" | b"SET" | b"DEL" | b"EXISTS" | b"TTL" | b"PTTL" | b"EXPIRE" | b"PEXPIRE"
                 | b"PING" | b"CLIENT" | b"CLUSTER",
                 _,
-            ) => return Err(WRONG_ARGS),
-            _ => return Err("ERR unknown command"),
+            ) => return Err(WRONG_ARGS.into()),
+            _ => return Err("ERR unknown command".into()),
         }
         Ok(())
     }
 
     /// Locks the shard that holds all of `keys`.
-    fn shard(&self, keys: &[&[u8]]) -> Result<MutexGuard<'_, Shard>, &'static str> {
+    fn shard(&self, keys: &[&[u8]]) -> Result<MutexGuard<'_, Shard>, Failure> {
         if keys.iter().any(|key| key.len() > MAX_KEY) {
-            return Err("ERR key is longer than 1024 bytes");
+            return Err("ERR key is longer than 1024 bytes".into());
         }
         let slot = slot_of(keys[0]);
         if keys[1..].iter().any(|key| slot_of(key) != slot) {
-            return Err("CROSSSLOT Keys in request don't hash to the same slot");
+            return Err("CROSSSLOT Keys in request don't hash to the same slot".into());
         }
-        Ok(self.lock(shard_of(slot)))
-    }
-
-    fn lock(&self, shard: u16) -> MutexGuard<'_, Shard> {
-        self.shards[usize::from(shard)]
-            .lock()
-            .expect("a panic while holding a shard stops the node")
+        let shard = shard_of(slot);
+        match &self.shards[usize::from(shard)] {
+            Some(shard) => Ok(lock(shard)),
+            None => Err(Failure::Moved {
+                slot,
+                owner: self.map.owner(shard),
+            }),
+        }
     }
 
     fn info(&self) -> String {
         let (mut keys, mut used, mut total) = (0, 0, Stats::default());
-        for shard in 0..SHARDS {
-            let shard = self.lock(shard);
+        for shard in self.shards.iter().flatten() {
+            let shard = lock(shard);
             let stats = shard.stats();
             keys += shard.len();
             used += shard.used();
@@ -151,7 +207,8 @@ impl Cache {
         format!(
             "# Memory\r\nused_memory:{used}\r\nmaxmemory:{}\r\n\
              # Stats\r\nkeyspace_hits:{}\r\nkeyspace_misses:{}\r\nevicted_keys:{}\r\n\
-             # Keyspace\r\nkeys:{keys}\r\n",
+             # Keyspace\r\nkeys:{keys}\r\n\
+             # Cluster\r\ncluster_enabled:1\r\n",
             self.memory, total.hits, total.misses, total.evictions
         )
     }
@@ -159,8 +216,17 @@ impl Cache {
     /// For tests and fuzzing.
     #[doc(hidden)]
     pub fn check(&self) {
-        (0..SHARDS).for_each(|shard| self.lock(shard).check());
+        self.shards
+            .iter()
+            .flatten()
+            .for_each(|shard| lock(shard).check());
     }
+}
+
+fn lock(shard: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
+    shard
+        .lock()
+        .expect("a panic while holding a shard stops the node")
 }
 
 fn hello(out: &mut Vec<u8>) {
@@ -219,6 +285,16 @@ fn set_options(options: &[&[u8]], now: u64) -> Result<u64, &'static str> {
 mod tests {
     use super::*;
 
+    /// Nodes of one cluster with the least memory allowed.
+    fn cluster(count: usize) -> Vec<Cache> {
+        let nodes = (0..count).map(|i| format!("10.0.0.1:{}", 7000 + i).parse().unwrap());
+        let map = ShardMap::new(nodes.collect()).unwrap();
+        let memory = Cache::min_memory(&map);
+        (0..count)
+            .map(|me| Cache::new(map.clone(), me, memory, 1))
+            .collect()
+    }
+
     /// Runs a space-separated command at time `now` and returns the raw reply.
     fn run(cache: &Cache, now: u64, command: &str) -> String {
         let args: Vec<&[u8]> = command.split(' ').map(str::as_bytes).collect();
@@ -229,7 +305,7 @@ mod tests {
 
     #[test]
     fn commands_reply_like_redis() {
-        let cache = Cache::new(MIN_MEMORY, 1);
+        let cache = &cluster(1)[0];
         for (now, command, reply) in [
             (0, "PING", "+PONG\r\n"),
             (0, "ping hi", "$2\r\nhi\r\n"),
@@ -263,15 +339,20 @@ mod tests {
             (0, "CLUSTER KEYSLOT somekey", ":11058\r\n"),
             (0, "CLIENT SETINFO LIB-NAME x", "+OK\r\n"),
             (0, "COMMAND DOCS", "*0\r\n"),
+            (
+                0,
+                "CLUSTER MYID",
+                "$40\r\n0000000000000000000000000000000000000001\r\n",
+            ),
         ] {
-            assert_eq!(run(&cache, now, command), reply, "{command} at {now}");
+            assert_eq!(run(cache, now, command), reply, "{command} at {now}");
         }
         cache.check();
     }
 
     #[test]
     fn bad_commands_get_one_error() {
-        let cache = Cache::new(MIN_MEMORY, 1);
+        let cache = &cluster(1)[0];
         let long_key = format!("GET {}", "k".repeat(MAX_KEY + 1));
         for (command, start) in [
             ("GET", "-ERR wrong number"),
@@ -289,15 +370,55 @@ mod tests {
             ("CLUSTER RESET", "-ERR unknown subcommand"),
             (&long_key, "-ERR key is longer"),
         ] {
-            let reply = run(&cache, 0, command);
+            let reply = run(cache, 0, command);
             assert!(reply.starts_with(start), "{command}: {reply}");
             assert_eq!(reply.matches("\r\n").count(), 1, "{command}: {reply}");
         }
     }
 
     #[test]
+    fn exactly_one_node_serves_a_key_and_the_others_point_to_it() {
+        let nodes = cluster(3);
+        let mut served = [0; 3];
+        for n in 0..300 {
+            let replies: Vec<_> = nodes
+                .iter()
+                .map(|node| run(node, 0, &format!("SET key:{n} x")))
+                .collect();
+            let owner = replies.iter().position(|reply| reply == "+OK\r\n").unwrap();
+            let slot = slot_of(format!("key:{n}").as_bytes());
+            let moved = format!("-MOVED {slot} 10.0.0.1:{}\r\n", 7000 + owner);
+            for (node, reply) in replies.iter().enumerate() {
+                assert!(node == owner || *reply == moved, "{reply}");
+            }
+            served[owner] += 1;
+        }
+        assert!(served.iter().all(|&count| count > 70), "{served:?}");
+    }
+
+    #[test]
+    fn cluster_replies_match_the_redis_format() {
+        let node = &cluster(2)[1];
+        let (a, b) = (map::id(0), map::id(1));
+        assert_eq!(
+            run(node, 0, "CLUSTER SLOTS"),
+            format!(
+                "*2\r\n*3\r\n:0\r\n:8191\r\n*4\r\n$8\r\n10.0.0.1\r\n:7000\r\n$40\r\n{a}\r\n*0\r\n\
+                 *3\r\n:8192\r\n:16383\r\n*4\r\n$8\r\n10.0.0.1\r\n:7001\r\n$40\r\n{b}\r\n*0\r\n"
+            )
+        );
+        assert_eq!(
+            node.map.nodes_text(1),
+            format!(
+                "{a} 10.0.0.1:7000@0 master - 0 0 0 connected 0-8191\n\
+                 {b} 10.0.0.1:7001@0 myself,master - 0 0 0 connected 8192-16383\n"
+            )
+        );
+    }
+
+    #[test]
     fn the_largest_value_fits_at_the_minimum_memory() {
-        let cache = Cache::new(MIN_MEMORY, 1);
+        let cache = &cluster(1)[0];
         let (key, value) = (vec![b'k'; MAX_KEY], vec![b'v'; resp::MAX_BULK]);
         let mut out = Vec::new();
         cache.execute(&[b"SET", &key, &value], 0, &mut out);

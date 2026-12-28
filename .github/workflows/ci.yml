@@ -32,3 +32,11 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq redis-tools
       - run: scripts/smoke.sh
       - run: python3 scripts/memory.py
+  cluster:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq redis-tools
+      - run: python3 -m venv ~/venv && ~/venv/bin/pip install -q redis==8.2.1
+      - run: ~/venv/bin/python scripts/cluster_test.py

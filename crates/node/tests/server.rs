@@ -1,4 +1,5 @@
-use cache_core::cache::{Cache, MIN_MEMORY};
+use cache_core::cache::Cache;
+use cache_core::map::ShardMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8,7 +9,9 @@ use tokio::time::timeout;
 async fn start(max_clients: usize) -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let cache = Arc::new(Cache::new(MIN_MEMORY, 1));
+    let map = ShardMap::new(vec!["127.0.0.1:1".parse().unwrap()]).unwrap();
+    let memory = Cache::min_memory(&map);
+    let cache = Arc::new(Cache::new(map, 0, memory, 1));
     tokio::spawn(cache_node::serve(listener, cache, max_clients));
     address
 }

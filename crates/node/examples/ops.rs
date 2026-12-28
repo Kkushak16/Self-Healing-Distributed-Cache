@@ -1,6 +1,7 @@
 //! Time per command without the network. Run: cargo run --release -p cache-node --example ops
 
 use cache_core::cache::Cache;
+use cache_core::map::ShardMap;
 use cache_core::resp;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -39,6 +40,11 @@ fn measure(name: &str, input: &[u8], mut each: impl FnMut(&[&[u8]])) {
     println!("{name:<34} {best:>10.0} ns");
 }
 
+fn cache(memory: usize) -> Cache {
+    let map = ShardMap::new(vec!["127.0.0.1:1".parse().unwrap()]).unwrap();
+    Cache::new(map, 0, memory, 1)
+}
+
 fn main() {
     let value = [b'x'; 100];
     let (mut gets, mut sets) = (Vec::new(), Vec::new());
@@ -51,7 +57,7 @@ fn main() {
     measure("parse GET only", &gets, |args| {
         black_box(args);
     });
-    let cache = Cache::new(256 << 20, 1);
+    let cache = cache(256 << 20);
     let mut execute = |args: &[&[u8]]| {
         out.clear();
         cache.execute(args, 0, &mut out);
@@ -63,7 +69,7 @@ fn main() {
 
     let mut scan = Vec::new();
     let mut n = 0u64;
-    let small = Cache::new(80 << 20, 1);
+    let small = self::cache(80 << 20);
     measure("SET, 100 bytes, new key, evicts", &sets, |args| {
         n += 1;
         scan.clear();

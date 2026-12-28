@@ -1,48 +1,69 @@
-use cache_core::cache::{Cache, MIN_MEMORY};
+use cache_core::cache::Cache;
+use cache_core::map::ShardMap;
 use std::hash::{BuildHasher, RandomState};
 use std::process::ExitCode;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
-const USAGE: &str =
-    "usage: cache-node [--listen 127.0.0.1:6379] [--memory-mb 256] [--max-clients 1024]
+const USAGE: &str = "usage: cache-node [options]
+  --listen ADDRESS     where to accept clients (default 127.0.0.1:6379)
+  --announce ADDRESS   the address clients should use, if it differs from --listen
+  --nodes LIST         all nodes of the cluster, separated by commas (default: only this node)
+                       Every node needs the same list in the same order.
+  --memory-mb N        memory for stored data (default 256). Use the same on every node.
+  --max-clients N      most clients at once (default 1024)
 
 There is no authentication. Listen only on a private address.";
 
 struct Options {
     listen: String,
-    memory_mb: usize,
+    map: ShardMap,
+    me: usize,
+    memory: usize,
     max_clients: usize,
 }
 
 fn options(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
-    let mut options = Options {
-        listen: "127.0.0.1:6379".into(),
-        memory_mb: 256,
-        max_clients: 1024,
-    };
+    let mut listen = "127.0.0.1:6379".to_string();
+    let (mut announce, mut nodes) = (None, None);
+    let (mut memory_mb, mut max_clients) = (256, 1024);
     while let Some(name) = args.next() {
         let value = args.next().ok_or(format!("{name} needs a value"))?;
         let number = || {
             value
-                .parse()
+                .parse::<usize>()
                 .map_err(|_| format!("{name} needs a whole number, not {value}"))
         };
         match name.as_str() {
-            "--listen" => options.listen = value,
-            "--memory-mb" => options.memory_mb = number()?,
-            "--max-clients" => options.max_clients = number()?,
+            "--listen" => listen = value,
+            "--announce" => announce = Some(value),
+            "--nodes" => nodes = Some(value),
+            "--memory-mb" => memory_mb = number()?,
+            "--max-clients" => max_clients = number()?,
             _ => return Err(format!("unknown option {name}")),
         }
     }
-    let min = MIN_MEMORY.div_ceil(1 << 20);
-    if !(min..1 << 30).contains(&options.memory_mb) {
+
+    let announce = announce.unwrap_or_else(|| listen.clone());
+    let nodes = nodes.unwrap_or_else(|| announce.clone());
+    let map = ShardMap::new(nodes.split(',').map(str::parse).collect::<Result<_, _>>()?)?;
+    let me = map
+        .position(&announce.parse()?)
+        .ok_or(format!("this node, {announce}, is not in --nodes"))?;
+    let min = Cache::min_memory(&map).div_ceil(1 << 20);
+    if !(min..1 << 30).contains(&memory_mb) {
         return Err(format!("--memory-mb must be at least {min}"));
     }
-    if !(1..=1 << 20).contains(&options.max_clients) {
+    if !(1..=1 << 20).contains(&max_clients) {
         return Err("--max-clients must be between 1 and 1048576".into());
     }
-    Ok(options)
+    Ok(Options {
+        listen,
+        map,
+        me,
+        memory: memory_mb << 20,
+        max_clients,
+    })
 }
 
 fn main() -> ExitCode {
@@ -54,7 +75,7 @@ fn main() -> ExitCode {
         }
     };
     let seed = RandomState::new().hash_one(0);
-    let cache = Arc::new(Cache::new(options.memory_mb << 20, seed));
+    let cache = Arc::new(Cache::new(options.map, options.me, options.memory, seed));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

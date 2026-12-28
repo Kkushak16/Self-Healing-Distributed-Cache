@@ -1,6 +1,6 @@
 # Protocol
 
-Draft 0.1. The numbers are starting values and will be tuned with measurements. Only the data and connection commands of a single node are built so far; see the README.
+Draft 0.1. The numbers are starting values and will be tuned with measurements. Built so far: the data, cluster and connection commands, and `MOVED` from a map that is fixed at start. The rest is design; see the README.
 
 ## Clients
 
@@ -11,7 +11,7 @@ Clients speak RESP2, the Redis protocol, and find nodes the way Redis Cluster cl
 | Group | Commands |
 |---|---|
 | Data | `GET`, `SET` with `EX`, `PX`, `EXAT` or `PXAT`, `DEL`, `EXISTS`, `TTL`, `PTTL`, `EXPIRE`, `PEXPIRE` |
-| Cluster | `CLUSTER SLOTS`, `CLUSTER SHARDS`, `CLUSTER NODES`, `CLUSTER KEYSLOT` |
+| Cluster | `CLUSTER SLOTS`, `CLUSTER SHARDS`, `CLUSTER NODES`, `CLUSTER INFO`, `CLUSTER MYID`, `CLUSTER KEYSLOT` |
 | Connection | `PING`, `HELLO 2`, `CLIENT SETINFO`, `COMMAND`, `INFO` |
 | Fill | `FILL.GET`, `FILL.SET` |
 
@@ -20,6 +20,10 @@ Clients speak RESP2, the Redis protocol, and find nodes the way Redis Cluster cl
 | `-MOVED <slot> <host>:<port>` | Another node is the primary |
 | `-CLUSTERDOWN` | The shard has no primary, or this node's lease has expired |
 | `-CROSSSLOT` | One command names keys in different slots |
+
+`COMMAND` lists only the commands that name keys. Some clients read it to find the key in a command.
+
+**Fixed map:** until the control group exists, every node is started with the same list of `n` nodes. Node `shard * n / 64`, rounded down and counted from 0, serves the shard, so each node has one range of slots. A node's ID is its position in the list, counted from 1, as 40 hexadecimal digits.
 
 Limits: keys up to 1 KiB, values up to 1 MiB. The server checks lengths before it allocates memory.
 
