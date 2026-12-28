@@ -1,0 +1,52 @@
+# Contract
+
+What the cache promises, which failures it is designed to survive, and what it does not promise. Nothing here is proven yet. Each promise names the check that will test it.
+
+## Terms
+
+- **Slot:** one of 16,384 buckets. A key always maps to the same slot.
+- **Shard:** 256 consecutive slots. There are 64 shards. A shard is the unit of ownership, replication and repair.
+- **Primary:** the one node that serves a shard. **Replica:** a node that holds a copy and serves no clients.
+- **Control group:** three nodes that agree, by majority, on who owns each shard.
+- **Lease:** permission for a node to serve for a short time.
+- **Epoch:** a number for each shard that rises every time its primary changes.
+
+## Failures we design for
+
+| Failure | Expected behaviour |
+|---|---|
+| A node crashes | Its shards move to their replicas |
+| A node restarts with empty memory | It rejoins as a replica and copies the data |
+| The network splits | Only the side with a control majority can keep serving |
+| Messages are lost, delayed, repeated or reordered | No effect on the promises below |
+| A process pauses for seconds | It finds its lease expired and stops serving |
+| A node is slow but alive | Reported as degraded, then its shards are moved |
+| The control leader fails | A new leader is elected; serving continues if this takes less than the remaining lease time |
+
+## Assumptions
+
+- Clocks used for leases drift by at most 4.7% each. Clocks do not need to agree on the time of day for safety.
+- The lease clock keeps running while a machine is suspended. On Linux this means `CLOCK_BOOTTIME`, because `CLOCK_MONOTONIC` stops.
+- Nodes are not malicious, and the network between them is private. There is no authentication or encryption. Do not expose a node to the internet.
+- The application has a database that holds the true data.
+
+## Promises
+
+| # | Promise | How it will be checked |
+|---|---|---|
+| P1 | At most one node holds the right to serve a shard at any moment | Checked after every simulation step; formal model of the lease rules |
+| P2 | A failover loses only recent writes: those acknowledged within the last 3 seconds before the old primary stopped serving | Recorded client history compared with the state after failover |
+| P3 | A copy that is not up to date is never promoted. If no good copy exists, the shard restarts empty | Checked at every promotion |
+| P4 | When faults stop, both copies of a shard become identical, ignoring expired keys | Checksum comparison at the end of each run |
+| P5 | Clients that use the fill commands start at most a configured number of database loads per second | Counted at a fake database |
+
+P2 relies on the replica being less than 1 second behind when the last lease was requested, plus the 2-second lease. See [Protocol](protocol.md#replication).
+
+## Not promised
+
+- **Durability.** Data lives only in memory. If both copies of a shard are lost, that shard starts empty.
+- **No lost writes.** A write is acknowledged before the replica has it. Losing a new key causes a miss. Losing an overwrite can bring back the older value until it expires or is written again. Losing a delete can bring back the deleted value in the same way.
+- **Linearizability across failover.** This follows from the point above.
+- **Availability without a control majority.** If two of the three control nodes are down, every primary stops serving within 2 seconds. The application must then use its database directly.
+- **Exact expiry.** Expiry uses the time of day, so after a failover it can be off by the difference between two nodes' clocks.
+- **Database protection for plain `GET`.** A plain miss returns nil, and the cache cannot see what the client does next.

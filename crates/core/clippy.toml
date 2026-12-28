@@ -1,0 +1,16 @@
+# This crate must behave the same on every run, so that a failing simulation can be replayed from its seed.
+# Time, randomness and network input are passed in by the caller.
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "pass the time in" },
+    { path = "std::time::SystemTime::now", reason = "pass the time in" },
+    { path = "std::collections::HashMap::new", reason = "random iteration order breaks replay; use BTreeMap or a fixed hasher" },
+    { path = "std::collections::HashSet::new", reason = "random iteration order breaks replay; use BTreeSet or a fixed hasher" },
+    { path = "std::thread::sleep", reason = "return a deadline instead" },
+    { path = "std::thread::spawn", reason = "core logic is single-threaded" },
+]
+disallowed-types = [
+    { path = "std::net::TcpStream", reason = "no I/O in core" },
+    { path = "std::net::TcpListener", reason = "no I/O in core" },
+    { path = "std::net::UdpSocket", reason = "no I/O in core" },
+    { path = "std::hash::RandomState", reason = "random iteration order breaks replay" },
+]
