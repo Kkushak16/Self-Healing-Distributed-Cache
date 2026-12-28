@@ -1,6 +1,6 @@
 # Protocol
 
-Draft 0.1. The numbers are starting values and will be tuned with measurements. Not built yet: the fill commands and slow-node reports.
+Draft 0.1. The numbers are starting values and will be tuned with measurements.
 
 ## Clients
 
@@ -36,9 +36,15 @@ These stop many clients from loading the same missing key at once.
   - `["HIT", value]`
   - `["LOAD", token]`: load the value from the database, then call `FILL.SET`
   - `["WAIT", ms]`: someone else is loading it, or the load limit is reached; ask again later
-- `FILL.SET key token value [PX ms]` stores the value only if the token is still valid. Any write or delete of the key cancels its token, so a slow loader cannot overwrite newer data.
+- `FILL.SET key token value [PX ms]` stores the value only if the token is still valid. It takes the same expiry options as `SET`. It replies `OK`, or nil if the token is no longer valid. The client can use the value it loaded in both cases.
 
-A token lasts 10 seconds. Each node limits how many tokens it issues per second, so the whole cluster starts at most `limit x nodes` loads per second. Tokens are not replicated: a failover cancels them.
+Any write or delete of the key cancels its token, also a `DEL` of a key that is missing. So if the application deletes the key after each change in the database, a slow loader cannot store an outdated value. A client whose load failed can use `DEL` too, so that the next client may try at once.
+
+A token lasts 10 seconds. Tokens are not replicated: a failover or a move cancels them.
+
+**Limit:** `--fill-limit` is the most tokens that a node issues in any second. Up to a tenth of them can come at once, and the rest are spread evenly, so the limit is exact, but a steady flow reaches only about 91% of it. It holds at the moment a node issues the tokens: network delays can push a few loads together. The cluster as a whole starts at most `limit x nodes` loads per second. If one node has most of the busy keys, the cluster allows less.
+
+**What clients must do:** the limit works only if clients never go to the database without a token, also when the cache does not answer. During a failover, some requests then fail. `examples/fill_cache.py` shows such a client. It retries, but each request earns only a tenth of a retry, so that a long outage does not cause a flood of them.
 
 ## Control group
 
@@ -106,7 +112,16 @@ Each node probes one random member every 500 ms. After 200 ms without a reply it
 
 SWIM never changes ownership. Each node sends its list of dead nodes with its renewals. If most of the other live nodes call a node dead, the leader stops renewing its lease, which starts a normal failover. If half the cluster or more is accused, the probes themselves are the likely problem, and the leader ignores them.
 
-**Slow nodes** (not built yet)**:** nodes also report the latency and error rate of real requests, because a node can answer probes while its requests hang.
+### Slow nodes
+
+A node can answer probes and renew its lease while requests hang. So every node also sends each other node a request over TCP every 200 ms, which takes the same locks as commands. A node is slow for its peer if at least 5 of the last 10 requests took 100 ms or more. A refused connection says nothing about speed and does not count.
+
+Nodes send the list of slow nodes with their renewals. If most of the other live nodes call a node slow, the leader takes everything from it:
+
+1. All its shards with a `ready` replica on a healthy node move there at once, as described under "Planned moves". No confirmed write is lost, and nothing has to be copied.
+2. Its replicas are then replaced by new ones on healthy nodes, a few at a time. If the healthy nodes have no room, some stay.
+
+It gets shards again 10 seconds after the last such report. A slow node also sees all others as slow, but that is only one vote. If half the cluster or more looks slow, the network or the machine is the likely cause, and nothing moves.
 
 ## Replication
 

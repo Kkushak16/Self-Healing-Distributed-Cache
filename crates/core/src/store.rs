@@ -13,6 +13,7 @@
 //! replica of the same size that replays them holds the same entries, so it never needs to evict.
 
 use crate::resp;
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hasher};
 
 pub const NEVER: u64 = u64::MAX;
@@ -175,6 +176,13 @@ impl<'a> Iterator for Pieces<'a> {
     }
 }
 
+/// Permission for one client to load a missing key from the database.
+struct Fill {
+    token: u64,
+    /// On a clock that never jumps, unlike the other times here.
+    until: u64,
+}
+
 /// Times are milliseconds since the Unix epoch and always come from the caller.
 pub struct Shard {
     /// Never grows past its first capacity.
@@ -190,6 +198,11 @@ pub struct Shard {
     stats: Stats,
     /// Changes since the caller last took them, or `None` if nobody needs them.
     pub journal: Option<Vec<Change>>,
+    /// By the hash of the key. Two keys with the same hash share a fill, so one of them waits
+    /// longer than it must.
+    fills: BTreeMap<u32, Fill>,
+    /// Expired fills are removed when there are this many.
+    fills_sweep: usize,
 }
 
 /// One change to a shard, written like a client command.
@@ -217,6 +230,8 @@ impl Shard {
             seed,
             stats: Stats::default(),
             journal: None,
+            fills: BTreeMap::new(),
+            fills_sweep: 0,
         }
     }
 
@@ -298,8 +313,38 @@ impl Shard {
         true
     }
 
+    /// Whether a client is loading this key.
+    pub fn is_filling(&self, key: &[u8], mono: u64) -> bool {
+        let fill = self.fills.get(&self.hash(key));
+        fill.is_some_and(|fill| mono < fill.until)
+    }
+
+    /// Allows the owner of `token` to store this key, until it is written or deleted.
+    pub fn start_fill(&mut self, key: &[u8], token: u64, mono: u64, until: u64) {
+        if self.fills.len() >= self.fills_sweep {
+            self.fills.retain(|_, fill| mono < fill.until);
+            self.fills_sweep = 2 * self.fills.len().max(16);
+        }
+        self.fills.insert(self.hash(key), Fill { token, until });
+    }
+
+    /// Whether `token` may still store this key.
+    pub fn may_fill(&self, key: &[u8], token: u64, mono: u64) -> bool {
+        let fill = self.fills.get(&self.hash(key));
+        fill.is_some_and(|fill| fill.token == token && mono < fill.until)
+    }
+
+    /// Forgets all fills. Needed when another node may have changed the shard.
+    pub fn cancel_fills(&mut self) {
+        self.fills.clear();
+    }
+
     /// Returns whether the key existed.
     pub fn delete(&mut self, key: &[u8], now: u64) -> bool {
+        // Also if the key is missing: the client says that what a loader has read is outdated.
+        if !self.fills.is_empty() {
+            self.fills.remove(&self.hash(key));
+        }
         let Some((at, _)) = self.live(key, now) else {
             return false;
         };
@@ -323,6 +368,7 @@ impl Shard {
             return Err(TooLarge);
         }
         let hash = self.hash(key);
+        self.fills.remove(&hash);
         let (queue, uses) = match self.find(key, hash) {
             Some((at, old)) => {
                 self.remove(at);
@@ -445,6 +491,12 @@ impl Shard {
             hasher.finish()
         };
         changes.into_iter().map(hash).fold(0, u64::wrapping_add)
+    }
+
+    /// For tests: how many fills are remembered.
+    #[doc(hidden)]
+    pub fn fills(&self) -> usize {
+        self.fills.len()
     }
 
     /// Reads a value without counting as a use.

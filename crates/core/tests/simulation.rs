@@ -11,6 +11,7 @@
 
 use cache_core::cache::{Append, Cache, Have, Moment};
 use cache_core::control::{Answer, Grant, Leader, Renew};
+use cache_core::latency::{Latency, PROBE_MS};
 use cache_core::map::{Nodes, ShardMap};
 use cache_core::rng::Rng;
 use cache_core::slot::{shard_of, slot_of};
@@ -26,7 +27,9 @@ const KEYS: u64 = 300;
 const MS: u64 = 1_000;
 const FAULTS_END: u64 = 40_000 * MS;
 /// The longest faults go on for 24 seconds after that, and then the nodes are balanced.
-const END: u64 = 110_000 * MS;
+const END: u64 = 130_000 * MS;
+/// A stuttering node runs for 50 ms, then stops for 300 ms.
+const STUTTER: (u64, u64) = (350 * MS, 50 * MS);
 /// Losing writes older than this breaks the contract. Clocks here run up to 4.5% wrong.
 const MAX_LOSS: u64 = 3_150 * MS;
 
@@ -51,6 +54,9 @@ enum Mail {
     Grant(Grant),
     Append(Append),
     Have(Have),
+    /// When it was sent, on the sender's clock.
+    Probe(u64),
+    Probed(u64),
     Raft(u64, Raft),
 }
 
@@ -66,6 +72,14 @@ enum Step {
     Begin,
     Execute(Moment, Command, u64),
     Reply(Moment, u64, u64),
+    Probe,
+    Ask(u64),
+    /// A client has loaded a key and stores it. It also knows the newest write when it asked.
+    Fill {
+        k: u64,
+        token: String,
+        newest: Option<u64>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +119,8 @@ struct Host {
     up: bool,
     run: u64,
     paused_until: u64,
+    stutters_until: u64,
+    latency: Latency,
     clock_offset: u64,
     clock_rate: f64,
     cache: Cache,
@@ -149,6 +165,7 @@ struct Sim {
     promotions: u64,
     resets: u64,
     replies: u64,
+    fills: u64,
 }
 
 fn key(k: u64) -> Vec<u8> {
@@ -169,6 +186,8 @@ impl Sim {
                 up: false,
                 run: 0,
                 paused_until: 0,
+                stutters_until: 0,
+                latency: Latency::new(NODES),
                 clock_offset: rng.below(1_000_000) * MS,
                 clock_rate: 0.955 + rng.below(91) as f64 / 1_000.0,
                 cache: Cache::clustered(nodes.clone(), me, 1, 1 << 20, 1),
@@ -201,6 +220,7 @@ impl Sim {
             promotions: 0,
             resets: 0,
             replies: 0,
+            fills: 0,
         };
         (0..NODES).for_each(|node| sim.start(node));
         sim.push(5_000 * MS, Event::Fault);
@@ -214,10 +234,18 @@ impl Sim {
         (host.up, host.run, host.paused_until) = (true, run, 0);
         let known = host.cache.map();
         host.cache = Cache::clustered(self.nodes.clone(), node, run, 1 << 20, 1);
+        host.stutters_until = 0;
+        host.latency = Latency::new(NODES);
         host.swim = Swim::new(node, NODES, run);
         host.leader = Leader::new(NODES);
         (host.leading, host.heard_leader) = (None, mono);
-        let mut steps = vec![Step::Tick, Step::Renew, Step::Replicate, Step::Begin];
+        let mut steps = vec![
+            Step::Tick,
+            Step::Renew,
+            Step::Replicate,
+            Step::Begin,
+            Step::Probe,
+        ];
         if node < VOTERS {
             // A voter remembers the last committed map, but not whether the last stored one was
             // committed. The old map may still name this node, with its old run.
@@ -264,18 +292,32 @@ impl Sim {
     }
 
     fn run(&mut self) {
-        while let Some(Reverse((time, id))) = self.queue.pop() {
-            if time > END {
+        self.run_until(END);
+        self.check_recovered();
+    }
+
+    fn run_until(&mut self, end: u64) {
+        while let Some(&Reverse((time, id))) = self.queue.peek() {
+            if time > end {
                 break;
             }
+            self.queue.pop();
             self.now = time;
-            match self.events.remove(&id).unwrap() {
+            let Some(event) = self.events.remove(&id) else {
+                continue;
+            };
+            match event {
                 Event::Fault => self.fault(),
                 Event::Heal(fault) => self.cuts.retain(|cut| cut.2 != fault),
                 Event::Restart(node) => self.start(node),
                 Event::At { node, run, step } => {
                     let host = &self.hosts[node];
                     if !host.up || run != ANY && run != host.run {
+                        continue;
+                    }
+                    let into = time % STUTTER.0;
+                    if time < host.stutters_until && into >= STUTTER.1 {
+                        self.push(STUTTER.0 - into, Event::At { node, run, step });
                         continue;
                     }
                     if host.paused_until > time {
@@ -287,7 +329,6 @@ impl Sim {
                 }
             }
         }
-        self.check_recovered();
     }
 
     fn fault(&mut self) {
@@ -302,7 +343,7 @@ impl Sim {
             0 => self.rng.below(6_000 * MS),
             _ => (1_800 + self.rng.below(1_000)) * MS,
         };
-        match self.rng.below(7) {
+        match self.rng.below(8) {
             0 | 1 => {
                 if self.hosts[node].up {
                     self.hosts[node].up = false;
@@ -324,6 +365,7 @@ impl Sim {
                 self.cuts.push((other, node, self.faults));
                 self.push(4 * long, Event::Heal(self.faults));
             }
+            6 => self.hosts[node].stutters_until = self.now + 4 * long,
             _ => {
                 let side = self.rng.below(1 << NODES);
                 for (a, b) in (0..NODES).flat_map(|a| (0..NODES).map(move |b| (a, b))) {
@@ -353,7 +395,9 @@ impl Sim {
                 let host = &mut self.hosts[node];
                 if mono - host.renewed >= host.cache.renew_delay() {
                     host.renewed = mono;
-                    let renew = host.cache.renewal(mono, host.swim.failed());
+                    let renew = host
+                        .cache
+                        .renewal(mono, host.swim.failed(), host.latency.slow());
                     for voter in 0..VOTERS {
                         self.send(node, voter, Mail::Renew(renew.clone()));
                     }
@@ -395,6 +439,9 @@ impl Sim {
                 };
                 let (k, delay) = (self.rng.below(KEYS), self.rng.below(MS));
                 self.after(node, delay, Step::Execute(moment, command, k));
+                if self.rng.below(8) == 0 {
+                    self.after(node, 0, Step::Ask(k));
+                }
                 let next = self.rng.below(4 * MS);
                 self.after(node, next, Step::Begin);
             }
@@ -402,6 +449,60 @@ impl Sim {
                 if let Some(version) = self.execute(node, &moment, command, k) {
                     let delay = self.rng.below(MS);
                     self.after(node, delay, Step::Reply(moment, k, version));
+                }
+            }
+            Step::Probe => {
+                for to in (0..NODES).filter(|&to| to != node) {
+                    self.send(node, to, Mail::Probe(mono));
+                }
+                self.after(node, PROBE_MS * MS, Step::Probe);
+            }
+            Step::Ask(k) => {
+                let moment = self.hosts[node].cache.begin(self.now / MS, mono);
+                let mut out = Vec::new();
+                let cache = &self.hosts[node].cache;
+                cache.execute(&[b"FILL.GET", &key(k)], &moment, &mut out);
+                let reply = String::from_utf8(out).unwrap();
+                if self.is_current(node, k)
+                    && let Some(token) = reply.strip_prefix("*2\r\n$4\r\nLOAD\r\n")
+                {
+                    let token = token.split("\r\n").nth(1).unwrap().to_string();
+                    let newest = self.history[k as usize].last().map(|write| write.version);
+                    // Some loads take longer than the token lasts.
+                    let slow = self.rng.below(4) == 0;
+                    let delay = self.rng.below(if slow { 12_000 * MS } else { 50 * MS });
+                    // The client may have to ask another node by then.
+                    for to in 0..NODES {
+                        let (token, run) = (token.clone(), ANY);
+                        let step = Step::Fill { k, token, newest };
+                        self.push(
+                            delay,
+                            Event::At {
+                                node: to,
+                                run,
+                                step,
+                            },
+                        );
+                    }
+                }
+            }
+            Step::Fill { k, token, newest } => {
+                self.version += 1;
+                let moment = self.hosts[node].cache.begin(self.now / MS, mono);
+                let (value, mut out) = (self.version.to_string(), Vec::new());
+                let command: [&[u8]; 4] =
+                    [b"FILL.SET", &key(k), token.as_bytes(), value.as_bytes()];
+                self.hosts[node].cache.execute(&command, &moment, &mut out);
+                if self.is_current(node, k) && out == b"+OK\r\n" {
+                    let writes = &mut self.history[k as usize];
+                    let now = writes.last().map(|write| write.version);
+                    assert_eq!(now, newest, "{} µs: key {k}: an outdated fill", self.now);
+                    writes.push(Write {
+                        version: self.version,
+                        deleted: false,
+                        replied: None,
+                    });
+                    self.fills += 1;
                 }
             }
             Step::Reply(moment, k, version) => {
@@ -416,6 +517,13 @@ impl Sim {
         }
     }
 
+    /// A process that was suspended may still act on a shard that has a new primary. That must stay
+    /// without effect: the reply is dropped, and so is its copy.
+    fn is_current(&self, node: usize, k: u64) -> bool {
+        let (owner, epoch, _) = self.served[shard(k)];
+        owner == node && self.hosts[node].cache.map().shards[shard(k)].epoch == epoch
+    }
+
     /// Returns the version of a write that was carried out.
     fn execute(&mut self, node: usize, at: &Moment, command: Command, k: u64) -> Option<u64> {
         self.version += 1;
@@ -426,11 +534,7 @@ impl Sim {
             Command::Set => cache.execute(&[b"SET", &key, value.as_bytes()], at, &mut out),
             Command::Delete => cache.execute(&[b"DEL", &key], at, &mut out),
         }
-        // A process that was suspended may still act on a shard that has a new primary. That must
-        // stay without effect: the reply is dropped, and so is its copy.
-        let (owner, epoch, _) = self.served[shard(k)];
-        let current = owner == node && cache.map().shards[shard(k)].epoch == epoch;
-        if out.starts_with(b"-") || !current {
+        if out.starts_with(b"-") || !self.is_current(node, k) {
             return Cache::still_valid(at, self.mono(node))
                 .then_some(self.version)
                 .filter(|_| !out.starts_with(b"-") && !matches!(command, Command::Get));
@@ -476,6 +580,8 @@ impl Sim {
                 }
             }
             Mail::Have(have) => self.hosts[node].cache.confirmed(&have),
+            Mail::Probe(sent) => self.send(node, from, Mail::Probed(sent)),
+            Mail::Probed(sent) => self.hosts[node].latency.record(from, mono - sent),
             Mail::Grant(grant) => self.hosts[node].cache.grant(&grant),
             Mail::Renew(renew) => self.beat(node, Some(renew)),
             Mail::Raft(term, message) => self.raft(node, from, term, message),
@@ -728,7 +834,7 @@ fn faults_never_break_a_promise() {
         None => 0..number("SEEDS").unwrap_or(32),
     };
     let next = AtomicU64::new(seeds.start);
-    let totals = [const { AtomicU64::new(0) }; 3];
+    let totals = [const { AtomicU64::new(0) }; 4];
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     std::thread::scope(|scope| {
         for _ in 0..threads {
@@ -744,7 +850,9 @@ fn faults_never_break_a_promise() {
                         panic!("failed with SEED={seed}");
                     }
                     for (total, count) in
-                        totals.iter().zip([sim.promotions, sim.resets, sim.replies])
+                        totals
+                            .iter()
+                            .zip([sim.promotions, sim.resets, sim.replies, sim.fills])
                     {
                         total.fetch_add(count, Ordering::Relaxed);
                     }
@@ -752,8 +860,40 @@ fn faults_never_break_a_promise() {
             });
         }
     });
-    let [promotions, resets, replies] = totals.map(AtomicU64::into_inner);
-    println!("{promotions} promotions, {resets} empty starts, {replies} confirmed writes");
+    let [promotions, resets, replies, fills] = totals.map(AtomicU64::into_inner);
+    println!(
+        "{promotions} promotions, {resets} empty starts, {replies} confirmed writes, {fills} fills"
+    );
     // Without failovers that carry data, the checks above would mean little.
-    assert!(promotions > seeds.end - seeds.start);
+    assert!(promotions.min(fills) > seeds.end - seeds.start);
+}
+
+/// Without other faults, a slow node loses all its shards, no write is lost, and later it gets
+/// shards again.
+#[test]
+fn a_slow_node_hands_over_everything() {
+    for slow in 0..NODES {
+        let mut sim = Sim::new(slow as u64);
+        // Late messages would sometimes look like slow nodes.
+        (sim.loss_percent, sim.late_percent) = (0, 0);
+        sim.events.retain(|_, event| !matches!(event, Event::Fault));
+        sim.run_until(5_000 * MS);
+        sim.hosts[slow].stutters_until = 25_000 * MS;
+        sim.run_until(15_000 * MS);
+        for (node, host) in sim.hosts.iter().enumerate() {
+            let used = host
+                .cache
+                .map()
+                .shards
+                .iter()
+                .any(|shard| shard.primary == Some(slow));
+            assert!(
+                !used,
+                "node {node} thinks that slow node {slow} still has shards"
+            );
+        }
+        sim.run_until(END);
+        sim.check_recovered();
+        assert_eq!(sim.resets, 64, "only the first placement starts empty");
+    }
 }

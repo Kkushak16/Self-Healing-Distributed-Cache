@@ -26,6 +26,8 @@ pub const LAG_MS: u64 = 1_000;
 const FIRST_PLACEMENT_MS: u64 = 10_000;
 /// Shards are moved to balance the nodes only while fewer than this many lack a ready replica.
 const MAX_MOVES: usize = 4;
+/// A node gets no shards for this long after the others last called it slow.
+const SLOW_HOLD_MS: u64 = 10_000;
 
 /// A node asks for a lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +42,8 @@ pub struct Renew {
     pub replicas: Vec<ReplicaReport>,
     /// Nodes that the failure detector considers dead.
     pub failed: Vec<usize>,
+    /// Nodes that answer, but slowly.
+    pub slow: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +96,9 @@ pub struct Leader {
     last_grant: Vec<u64>,
     joining: Vec<Option<u64>>,
     failed: Vec<Vec<usize>>,
+    slow: Vec<Vec<usize>>,
+    /// Until when each node gets no shards.
+    slow_until: Vec<u64>,
     committing: bool,
 }
 
@@ -103,6 +110,8 @@ impl Leader {
             last_grant: vec![0; nodes],
             joining: vec![None; nodes],
             failed: vec![Vec::new(); nodes],
+            slow: vec![Vec::new(); nodes],
+            slow_until: vec![0; nodes],
             committing: false,
         }
     }
@@ -134,10 +143,11 @@ impl Leader {
             return Answer::Refuse;
         }
         self.failed[node].clone_from(&request.failed);
+        self.slow[node].clone_from(&request.slow);
         if self.committing {
             return Answer::Wait;
         }
-        let accused = self.is_accused(map, node);
+        let accused = is_accused(map, &self.failed, node);
         if map.runs[node] != request.run {
             // An older process on this address may still hold a lease, so wait until it is removed.
             if map.runs[node] == 0 && !accused {
@@ -195,17 +205,14 @@ impl Leader {
         Answer::Propose(next)
     }
 
-    /// Whether most of the other nodes call this node dead. If half the cluster is accused, the
-    /// detector's network is the likely cause, and nobody is.
-    fn is_accused(&self, map: &ShardMap, node: usize) -> bool {
-        let live: Vec<usize> = (0..map.runs.len()).filter(|&i| map.runs[i] != 0).collect();
-        let accused = |node: usize| {
-            let others = live.iter().filter(|&&i| i != node);
-            let votes = others.clone().filter(|&&i| self.failed[i].contains(&node));
-            votes.count() * 2 > others.count()
-        };
-        let total = (0..map.runs.len()).filter(|&i| accused(i)).count();
-        accused(node) && total * 2 < map.runs.len()
+    /// The nodes that should serve nothing, because they are or were slow.
+    pub fn avoided(&self, now: u64) -> Vec<bool> {
+        let avoided: Vec<bool> = self.slow_until.iter().map(|&until| now < until).collect();
+        let too_many = avoided.iter().filter(|&&avoid| avoid).count() * 2 >= avoided.len();
+        avoided
+            .into_iter()
+            .map(|avoid| avoid && !too_many)
+            .collect()
     }
 
     /// Called regularly. Returns a map to commit if nodes came or went.
@@ -241,9 +248,15 @@ impl Leader {
             }
             shard.moving &= shard.primary.is_some() && shard.replica.is_some();
         }
-        self.place(&mut next, now);
+        for node in 0..next.runs.len() {
+            if next.runs[node] != 0 && is_accused(&next, &self.slow, node) {
+                self.slow_until[node] = now + SLOW_HOLD_MS;
+            }
+        }
+        let avoid = self.avoided(now);
+        self.place(&mut next, now, &avoid);
         if next == *map {
-            balance(&mut next);
+            balance(&mut next, &avoid);
         }
         if next == *map {
             return None;
@@ -255,7 +268,7 @@ impl Leader {
     }
 
     /// Finds nodes for shards without a primary or replica.
-    fn place(&self, next: &mut ShardMap, now: u64) {
+    fn place(&self, next: &mut ShardMap, now: u64, avoid: &[bool]) {
         let live: Vec<usize> = (0..next.runs.len())
             .filter(|&i| next.runs[i] != 0)
             .collect();
@@ -285,7 +298,7 @@ impl Leader {
                 Some(live[i * live.len() / usize::from(SHARDS)])
             } else {
                 let free = live.iter().copied().filter(|&n| copies[n] < capacity);
-                free.min_by_key(|&n| (primaries[n], copies[n]))
+                free.min_by_key(|&n| (avoid[n], primaries[n], copies[n]))
             };
             let Some(node) = chosen else { continue };
             primaries[node] += 1;
@@ -312,7 +325,7 @@ impl Leader {
                 .iter()
                 .copied()
                 .filter(|&n| n != primary && copies[n] < capacity);
-            if let Some(node) = free.min_by_key(|&n| (pairs[primary][n], copies[n])) {
+            if let Some(node) = free.min_by_key(|&n| (avoid[n], pairs[primary][n], copies[n])) {
                 copies[node] += 1;
                 pairs[primary][node] += 1;
                 shard.replica = Some(Replica {
@@ -325,15 +338,45 @@ impl Leader {
     }
 }
 
-/// Starts one move, if a node has at least two shards more than another. A copy moves first, by
-/// choosing another replica. Later that replica can take over from the primary.
+/// Whether most of the other nodes accuse this node. If half the cluster is accused, the network is
+/// the likely cause, and nobody is.
+fn is_accused(map: &ShardMap, accused_by: &[Vec<usize>], node: usize) -> bool {
+    let live: Vec<usize> = (0..map.runs.len()).filter(|&i| map.runs[i] != 0).collect();
+    let accused = |node: usize| {
+        let others = live.iter().filter(|&&i| i != node);
+        let votes = others.clone().filter(|&&i| accused_by[i].contains(&node));
+        votes.count() * 2 > others.count()
+    };
+    let total = (0..map.runs.len()).filter(|&i| accused(i)).count();
+    accused(node) && total * 2 < map.runs.len()
+}
+
+/// Takes the shards from the nodes in `avoid`. If there are none, it starts one move if a node has
+/// at least two shards more than another. A copy moves first, by choosing another replica. Later
+/// that replica can take over from the primary.
 // shortcut: until the new replica is ready, the shard has one copy; let a shard have two replicas
 // if a crash in that time is seen to lose data that matters.
-fn balance(next: &mut ShardMap) {
+fn balance(next: &mut ShardMap, avoid: &[bool]) {
     let settled = |shard: &Assignment| !shard.moving && shard.replica.is_some_and(|r| r.ready);
-    if next.shards.iter().filter(|shard| !settled(shard)).count() >= MAX_MOVES {
+    // All at once: clients of a slow node are already waiting, and no data has to be copied.
+    let mut handed_over = false;
+    for shard in &mut next.shards {
+        let healthy = shard.replica.is_some_and(|replica| !avoid[replica.node]);
+        if shard.primary.is_some_and(|node| avoid[node]) && healthy && settled(shard) {
+            (shard.moving, handed_over) = (true, true);
+        }
+    }
+    if handed_over {
         return;
     }
+    // A slow node may never get its copies ready, so they need not be.
+    let leaving =
+        |shard: &Assignment| !shard.moving && shard.replica.is_some_and(|r| avoid[r.node]);
+    let busy = |shard: &&Assignment| !settled(shard) && !leaving(shard);
+    if next.shards.iter().filter(busy).count() >= MAX_MOVES {
+        return;
+    }
+    let capacity = copies_per_node(next.runs.len()) as i32;
     let nodes = next.runs.len();
     let (mut primaries, mut copies) = (vec![0_i32; nodes], vec![0_i32; nodes]);
     let mut pairs = vec![vec![0_i32; nodes]; nodes];
@@ -347,13 +390,15 @@ fn balance(next: &mut ShardMap) {
             if let Some(replica) = shard.replica {
                 copies[replica.node] += 1;
                 pairs[primary][replica.node] += 1;
-                if settled(shard) {
+                if settled(shard) || leaving(shard) {
                     settled_shards.push((i, primary, replica.node));
                 }
             }
         }
     }
-    let live: Vec<usize> = (0..nodes).filter(|&n| next.runs[n] != 0).collect();
+    let live: Vec<usize> = (0..nodes)
+        .filter(|&n| next.runs[n] != 0 && !avoid[n] && copies[n] < capacity)
+        .collect();
     let targets = |&(i, primary, from): &(usize, usize, usize)| {
         let others = live.iter().filter(move |&&to| to != primary && to != from);
         others.map(move |&to| (i, primary, from, to))
@@ -361,11 +406,11 @@ fn balance(next: &mut ShardMap) {
     let best = settled_shards
         .iter()
         .flat_map(targets)
-        .filter(|&(_, _, from, to)| copies[from] - copies[to] >= 2)
+        .filter(|&(_, _, from, to)| avoid[from] || copies[from] - copies[to] >= 2)
         .max_by_key(|&(_, primary, from, to)| {
             // Among equals, keep the replicas of each node spread over the others.
             let spread = pairs[primary][from] - pairs[primary][to];
-            (copies[from] - copies[to], spread)
+            (avoid[from], copies[from] - copies[to], spread)
         });
     if let Some((i, _, _, node)) = best {
         next.shards[i].replica = Some(Replica {
@@ -377,6 +422,7 @@ fn balance(next: &mut ShardMap) {
     }
     let best = settled_shards
         .iter()
+        .filter(|&&(_, _, replica)| !avoid[replica])
         .map(|&(i, primary, replica)| (primaries[primary] - primaries[replica], i))
         .max();
     if let Some((2.., i)) = best {
@@ -396,6 +442,7 @@ mod tests {
             version: map.version,
             replicas: Vec::new(),
             failed: Vec::new(),
+            slow: Vec::new(),
         }
     }
 
@@ -561,6 +608,133 @@ mod tests {
         assert_eq!(shard.replica.unwrap().node, 0);
     }
 
+    /// All `live` nodes ask for a lease, and the leader plans once.
+    fn step(
+        leader: &mut Leader,
+        map: &mut ShardMap,
+        now: u64,
+        live: impl Iterator<Item = usize>,
+        slow: &[usize],
+        drained: bool,
+    ) {
+        for node in live {
+            loop {
+                let mut request = renew(node, map);
+                request.slow = slow.iter().copied().filter(|&n| n != node).collect();
+                request.replicas = (map.shards.iter().enumerate())
+                    .filter(|(_, shard)| shard.primary == Some(node))
+                    .filter_map(|(i, shard)| {
+                        Some(ReplicaReport {
+                            shard: i,
+                            epoch: shard.epoch,
+                            since: shard.replica?.since,
+                            state: if drained {
+                                ReplicaState::Drained
+                            } else {
+                                shard.replica?.ready.then_some(ReplicaState::Ready)?
+                            },
+                        })
+                    })
+                    .collect();
+                match leader.renew(map, now, &request) {
+                    Answer::Propose(next) => *map = next,
+                    _ => break,
+                }
+                leader.finished(1);
+            }
+        }
+        if let Some(next) = leader.plan(map, now) {
+            for (old, new) in map.shards.iter().zip(&next.shards) {
+                let ready = old.replica.is_some_and(|replica| replica.ready);
+                assert!(
+                    ready || old.moving || !new.moving,
+                    "moves to an unready copy"
+                );
+            }
+            *map = next;
+            leader.finished(1);
+        }
+        let mut copies = vec![0; map.runs.len()];
+        for shard in &map.shards {
+            shard.primary.into_iter().for_each(|n| copies[n] += 1);
+            shard.replica.iter().for_each(|r| copies[r.node] += 1);
+        }
+        let most = copies_per_node(copies.len());
+        assert!(copies.iter().all(|&n| n <= most), "{copies:?}");
+    }
+
+    #[test]
+    fn a_slow_node_loses_its_shards_and_gets_them_back_later() {
+        for nodes in 3..=7 {
+            let (mut leader, mut map) = placed(nodes);
+            let copies = |map: &ShardMap| {
+                let has = |shard: &&Assignment| {
+                    shard.primary == Some(0) || shard.replica.is_some_and(|r| r.node == 0)
+                };
+                map.shards.iter().filter(has).count()
+            };
+            let mut run = |map: &mut ShardMap, from: u64, to: u64, slow: &[usize]| {
+                for now in (from..to).step_by(100) {
+                    step(&mut leader, map, now, 0..nodes, slow, now % 500 == 0);
+                }
+            };
+            run(&mut map, 100, 5_000, &[]);
+            let fair = copies(&map);
+            run(&mut map, 5_000, 60_000, &[0]);
+            assert_eq!(copies(&map), 0, "{nodes} nodes");
+            let settled = map.clone();
+            run(&mut map, 60_000, 60_000 + SLOW_HOLD_MS - 200, &[]);
+            assert_eq!(map, settled, "it may be slow again soon");
+            run(&mut map, 70_000, 140_000, &[]);
+            assert!(copies(&map).abs_diff(fair) <= 2, "{nodes} nodes");
+            assert!(
+                map.shards.iter().all(|shard| shard.born == 1),
+                "no data lost"
+            );
+            // If half of the cluster looks slow, nothing moves.
+            let settled = map.clone();
+            let many: Vec<usize> = (0..nodes.div_ceil(2)).collect();
+            run(&mut map, 140_000, 160_000, &many);
+            assert_eq!(map, settled);
+        }
+    }
+
+    #[test]
+    fn a_slow_node_helps_out_if_the_others_have_no_room() {
+        let (mut leader, mut map) = placed(5);
+        let on = |map: &ShardMap| {
+            let slow = |shard: &&Assignment| shard.primary == Some(0);
+            map.shards.iter().filter(slow).count()
+        };
+        for now in (100..60_000).step_by(100) {
+            // Three healthy nodes have room for 96 of the 128 copies.
+            let live = (0..5).filter(|&node| node != 1 || now < 5_000);
+            step(&mut leader, &mut map, now, live, &[0], now % 500 == 0);
+        }
+        assert_eq!(on(&map), 0, "it only holds replicas");
+        for now in (60_000..62_000).step_by(100) {
+            step(
+                &mut leader,
+                &mut map,
+                now,
+                [0, 2, 3, 4].into_iter(),
+                &[0],
+                true,
+            );
+            assert_eq!(on(&map), 0);
+        }
+        assert!(map.shards.iter().all(|shard| shard.replica.is_some()));
+    }
+
+    #[test]
+    fn nodes_that_look_slow_one_after_the_other_are_not_all_avoided() {
+        let (mut leader, mut map) = placed(3);
+        step(&mut leader, &mut map, 100, 0..3, &[0], true);
+        assert_eq!(leader.avoided(100), [true, false, false]);
+        step(&mut leader, &mut map, 200, 0..3, &[1], true);
+        assert_eq!(leader.avoided(200), [false; 3]);
+    }
+
     #[test]
     fn nodes_that_come_back_get_their_share_again() {
         for nodes in 3..=9 {
@@ -571,41 +745,9 @@ mod tests {
                 now += 100;
                 // Every node leaves once, then all stay.
                 gone = if round % 20 == 0 { gone + 1 } else { gone };
-                for node in (0..nodes).filter(|&node| gone - 1 != node) {
-                    loop {
-                        let mut request = renew(node, &map);
-                        request.replicas = (map.shards.iter().enumerate())
-                            .filter(|(_, shard)| shard.primary == Some(node))
-                            .filter_map(|(i, shard)| {
-                                Some(ReplicaReport {
-                                    shard: i,
-                                    epoch: shard.epoch,
-                                    since: shard.replica?.since,
-                                    state: if round % 10 == 0 {
-                                        ReplicaState::Drained // Lets several moves overlap.
-                                    } else {
-                                        shard.replica?.ready.then_some(ReplicaState::Ready)?
-                                    },
-                                })
-                            })
-                            .collect();
-                        match leader.renew(&map, now, &request) {
-                            Answer::Propose(next) => map = next,
-                            _ => break,
-                        }
-                        leader.finished(1);
-                    }
-                }
-                if let Some(next) = leader.plan(&map, now) {
-                    map = next;
-                    leader.finished(1);
-                }
-                let mut copies = vec![0; nodes];
-                for shard in &map.shards {
-                    shard.primary.into_iter().for_each(|n| copies[n] += 1);
-                    shard.replica.iter().for_each(|r| copies[r.node] += 1);
-                }
-                assert!(copies.iter().all(|&n| n <= copies_per_node(nodes)));
+                let live = (0..nodes).filter(|&node| gone - 1 != node);
+                // Seldom, so that several moves overlap.
+                step(&mut leader, &mut map, now, live, &[], round % 10 == 0);
             }
             assert_eq!(
                 leader.plan(&map, now),

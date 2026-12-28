@@ -13,6 +13,7 @@ use crate::slot::{SHARDS, shard_of, slot_of};
 use crate::store::{Change, NEVER, Shard, Stats, memory_for};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
@@ -20,7 +21,7 @@ pub const MAX_KEY: usize = 1024;
 
 /// Commands that name keys: name, number of arguments as Redis counts them, flag, position of the
 /// last key. Cluster clients read this to learn which node to ask.
-const KEY_COMMANDS: [(&str, i64, &str, i64); 8] = [
+const KEY_COMMANDS: [(&str, i64, &str, i64); 10] = [
     ("get", 2, "readonly", 1),
     ("set", -3, "write", 1),
     ("del", -2, "write", -1),
@@ -29,11 +30,14 @@ const KEY_COMMANDS: [(&str, i64, &str, i64); 8] = [
     ("pttl", 2, "readonly", 1),
     ("expire", 3, "write", 1),
     ("pexpire", 3, "write", 1),
+    ("fill.get", 2, "write", 1),
+    ("fill.set", -4, "write", 1),
 ];
 
 const WRONG_ARGS: &str = "ERR wrong number of arguments";
 const SYNTAX: &str = "ERR syntax error";
 const NOT_INTEGER: &str = "ERR value is not an integer or out of range";
+const TOO_LARGE: &str = "OOM value does not fit in the shard memory";
 const BAD_EXPIRY: &str = "ERR invalid expire time";
 
 /// Data that waits for a replica may use this much memory, or an eighth of the node's memory if
@@ -43,6 +47,17 @@ const MIN_LOG: usize = 4 << 20;
 const BATCH: usize = 1 << 20;
 /// A copy reads this many bytes at a time, while commands for the shard wait.
 const COPY_BATCH: usize = 256 << 10;
+
+/// How long a client may take to load a value from the database.
+const FILL_MS: u64 = 10_000;
+/// When to ask again while another client loads the value.
+const WAIT_LOAD_MS: i64 = 20;
+/// When to ask again if the node may not start more loads now.
+const WAIT_LIMIT_MS: i64 = 250;
+/// The most loads that each node starts in any second, unless it is told otherwise.
+pub const FILL_LIMIT: u32 = 1_000;
+/// Loads may bunch up as much as if they had been saved for this long.
+const FILL_BURST_NS: u64 = 100_000_000;
 
 pub struct Cache {
     nodes: Nodes,
@@ -59,6 +74,13 @@ pub struct Cache {
     lease: AtomicU64,
     log_bytes: AtomicUsize,
     log_limit: usize,
+    /// Fill tokens are numbers from here on.
+    first_token: u64,
+    loads: AtomicU64,
+    /// The time between two loads if they come evenly.
+    load_ns: u64,
+    /// When the next load would be due if they came evenly.
+    next_load: AtomicU64,
 }
 
 #[derive(Debug, Clone, core::marker::Copy, PartialEq, Eq)]
@@ -211,7 +233,34 @@ impl Cache {
             lease: AtomicU64::new(0),
             log_bytes: AtomicUsize::new(0),
             log_limit: (memory / 8).max(MIN_LOG),
+            // Tokens of the process that ran here before must not match. Clients see them, so they
+            // must not reveal the seed.
+            first_token: {
+                let mut hasher = DefaultHasher::new();
+                (seed, run, "tokens").hash(&mut hasher);
+                hasher.finish() >> 1
+            },
+            loads: AtomicU64::new(0),
+            load_ns: 0,
+            next_load: AtomicU64::new(0),
         }
+        .with_fill_limit(FILL_LIMIT)
+    }
+
+    /// Sets how many database loads this node may start in any second, at least 1.
+    pub fn with_fill_limit(mut self, per_second: u32) -> Self {
+        // A second holds a second's worth of loads and the burst, so the sum must be the limit.
+        self.load_ns = (1_000_000_000 + FILL_BURST_NS).div_ceil(u64::from(per_second));
+        self
+    }
+
+    /// Takes one load from this node's share, if there is one.
+    fn may_load(&self, mono: u64) -> bool {
+        let now = mono * 1_000_000;
+        let burst = FILL_BURST_NS.saturating_sub(self.load_ns);
+        let take = |next: u64| (next <= now + burst).then(|| next.max(now) + self.load_ns);
+        let order = Ordering::Relaxed;
+        self.next_load.try_update(order, order, take).is_ok()
     }
 
     /// With less memory, the largest allowed value would not fit in a shard.
@@ -290,6 +339,11 @@ impl Cache {
         }
         if (copy.role, copy.epoch, copy.since) != (role, new.epoch, since) || !keep {
             self.cut_log(copy, Link::Lost);
+            if copy.epoch != new.epoch
+                && let Some(data) = &mut copy.data
+            {
+                data.cancel_fills();
+            }
             let data = copy
                 .data
                 .as_mut()
@@ -316,7 +370,7 @@ impl Cache {
     }
 
     /// Prepares a lease request.
-    pub fn renewal(&self, mono: u64, failed: Vec<usize>) -> Renew {
+    pub fn renewal(&self, mono: u64, failed: Vec<usize>, slow: Vec<usize>) -> Renew {
         let map = self.map();
         let version = map.version;
         let report = |(shard, copy): (usize, &Mutex<Copy>)| {
@@ -355,6 +409,7 @@ impl Cache {
             version,
             replicas: self.copies.iter().enumerate().filter_map(report).collect(),
             failed,
+            slow,
         }
     }
 
@@ -594,8 +649,40 @@ impl Cache {
             (b"SET", [key, value, options @ ..]) => {
                 let expires_at = set_options(options, time)?;
                 self.with(&[key], now, |shard| shard.set(key, value, expires_at, time))?
-                    .map_err(|_| "OOM value does not fit in the shard memory")?;
+                    .map_err(|_| TOO_LARGE)?;
                 resp::simple(out, "OK");
+            }
+            (b"FILL.GET", [key]) => self.with(&[key], now, |shard| {
+                resp::array(out, 2);
+                if let Some(value) = shard.get(key, time) {
+                    resp::bulk(out, b"HIT");
+                    return resp::bulk_pieces(out, value.len(), value);
+                }
+                let wait = if shard.is_filling(key, now.mono) {
+                    WAIT_LOAD_MS
+                } else if !self.may_load(now.mono) {
+                    WAIT_LIMIT_MS
+                } else {
+                    let token = self.first_token + self.loads.fetch_add(1, Ordering::Relaxed);
+                    shard.start_fill(key, token, now.mono, now.mono + FILL_MS);
+                    resp::bulk(out, b"LOAD");
+                    return resp::bulk(out, token.to_string().as_bytes());
+                };
+                resp::bulk(out, b"WAIT");
+                resp::integer(out, wait);
+            })?,
+            (b"FILL.SET", [key, token, value, options @ ..]) => {
+                let expires_at = set_options(options, time)?;
+                let token = u64::try_from(number(token)?).map_err(|_| NOT_INTEGER)?;
+                let stored = self.with(&[key], now, |shard| {
+                    let valid = shard.may_fill(key, token, now.mono);
+                    valid.then(|| shard.set(key, value, expires_at, time))
+                })?;
+                match stored {
+                    Some(Ok(())) => resp::simple(out, "OK"),
+                    Some(Err(_)) => return Err(TOO_LARGE.into()),
+                    None => resp::nil(out),
+                }
             }
             (b"DEL", keys @ [_, ..]) => {
                 let deleted = self.with(keys, now, |shard| {
@@ -671,8 +758,8 @@ impl Cache {
             (b"COMMAND", _) => resp::array(out, 0),
             (b"INFO", _) => resp::bulk(out, self.info().as_bytes()),
             (
-                b"GET" | b"SET" | b"DEL" | b"EXISTS" | b"TTL" | b"PTTL" | b"EXPIRE" | b"PEXPIRE"
-                | b"PING" | b"CLIENT" | b"CLUSTER",
+                b"FILL.GET" | b"FILL.SET" | b"GET" | b"SET" | b"DEL" | b"EXISTS" | b"TTL" | b"PTTL"
+                | b"EXPIRE" | b"PEXPIRE" | b"PING" | b"CLIENT" | b"CLUSTER",
                 _,
             ) => return Err(WRONG_ARGS.into()),
             _ => return Err("ERR unknown command".into()),
@@ -755,6 +842,7 @@ impl Cache {
         format!(
             "# Memory\r\nused_memory:{used}\r\nmaxmemory:{}\r\n\
              # Stats\r\nkeyspace_hits:{}\r\nkeyspace_misses:{}\r\nevicted_keys:{}\r\n\
+             fill_loads:{}\r\n\
              # Keyspace\r\nkeys:{keys}\r\n\
              # Cluster\r\ncluster_enabled:1\r\nmap_version:{}\r\nprimary_shards:{primaries}\r\n\
              replica_shards:{replicas}\r\nshards_without_ready_replica:{unsafe_shards}\r\n\
@@ -763,6 +851,7 @@ impl Cache {
             total.hits,
             total.misses,
             total.evictions,
+            self.loads.load(Ordering::Relaxed),
             map.version,
             self.log_bytes.load(Ordering::Relaxed)
         )
@@ -917,7 +1006,7 @@ mod tests {
 
     /// What a node says about the replica of shard 0.
     fn state(node: &Cache, mono: u64) -> ReplicaState {
-        node.renewal(mono, vec![]).replicas[0].state
+        node.renewal(mono, vec![], vec![]).replicas[0].state
     }
 
     /// Runs a space-separated command at time `now` and returns the raw reply.
@@ -991,6 +1080,10 @@ mod tests {
             ("SET a 1 EX 9223372036854775807", "-ERR invalid expire"),
             ("EXPIRE a 9223372036854775807", "-ERR invalid expire"),
             ("DEL a b", "-CROSSSLOT"),
+            ("FILL.GET", "-ERR wrong number"),
+            ("FILL.SET a 1", "-ERR wrong number"),
+            ("FILL.SET a x 1", "-ERR value is not an integer"),
+            ("FILL.SET a 1 1 EX", "-ERR syntax"),
             ("HELLO 3", "-NOPROTO"),
             ("CLUSTER RESET", "-ERR unknown subcommand"),
             (&long_key, "-ERR key is longer"),
@@ -999,6 +1092,97 @@ mod tests {
             assert!(reply.starts_with(start), "{command}: {reply}");
             assert_eq!(reply.matches("\r\n").count(), 1, "{command}: {reply}");
         }
+    }
+
+    /// The token of a `LOAD` reply, or nothing for the other replies.
+    fn load(cache: &Cache, now: u64, key: &str) -> Option<String> {
+        let reply = run(cache, now, &format!("FILL.GET {key}"));
+        let token = reply.strip_prefix("*2\r\n$4\r\nLOAD\r\n")?;
+        token.split("\r\n").nth(1).map(str::to_string)
+    }
+
+    #[test]
+    fn one_client_loads_a_missing_key_and_the_others_wait() {
+        let cache = &standalone();
+        let fill = |now, token: &str| run(cache, now, &format!("FILL.SET a {token} new PX 50"));
+        let token = load(cache, 0, "a").unwrap();
+        let wait = "*2\r\n$4\r\nWAIT\r\n:20\r\n";
+        assert_eq!(run(cache, 1, "FILL.GET a"), wait);
+        assert_eq!(fill(1, "1"), "$-1\r\n");
+        assert_eq!(run(cache, 1, "GET a"), "$-1\r\n");
+        assert_eq!(fill(2, &token), "+OK\r\n");
+        let hit = "*2\r\n$3\r\nHIT\r\n$3\r\nnew\r\n";
+        assert_eq!(run(cache, 3, "FILL.GET a"), hit);
+        assert_eq!(fill(3, &token), "$-1\r\n", "a token works once");
+
+        // After its expiry the key is missing again. A client that never answers holds it up for
+        // 10 seconds.
+        let lost = load(cache, 52, "a").unwrap();
+        assert_eq!(load(cache, 52 + FILL_MS - 1, "a"), None);
+        assert_eq!(fill(52 + FILL_MS, &lost), "$-1\r\n", "too late");
+        let next = load(cache, 52 + FILL_MS, "a").unwrap();
+        assert_eq!(fill(52 + FILL_MS, &lost), "$-1\r\n");
+        assert_eq!(fill(52 + FILL_MS, &next), "+OK\r\n");
+    }
+
+    #[test]
+    fn a_write_or_delete_cancels_a_load() {
+        for change in ["SET a 1", "DEL a", "SET a 1 PXAT 1"] {
+            let cache = &standalone();
+            let token = load(cache, 5, "a").unwrap();
+            run(cache, 5, change);
+            let before = run(cache, 5, "GET a");
+            let reply = run(cache, 5, &format!("FILL.SET a {token} old"));
+            assert_eq!(reply, "$-1\r\n", "{change}");
+            assert_eq!(run(cache, 5, "GET a"), before);
+        }
+    }
+
+    #[test]
+    fn a_node_never_starts_more_loads_in_a_second_than_allowed() {
+        for limit in [1, 2, 9, 10, 11, 50, 999, 5_000] {
+            let cache = standalone().with_fill_limit(limit);
+            let mut rng = crate::rng::Rng(u64::from(limit));
+            let (mut starts, mut now) = (Vec::new(), 7);
+            for n in 0..60_000 {
+                // Pauses let it save up as much as it can.
+                now += if n % 9_000 == 0 {
+                    1_500
+                } else {
+                    u64::from(rng.below(3) == 0)
+                };
+                starts.extend(cache.may_load(now).then_some(now));
+            }
+            let limit = limit as usize;
+            let busiest = starts.windows(limit + 1).map(|w| w[limit] - w[0]).min();
+            assert!(busiest.is_none_or(|ms| ms > 1_000), "{limit}: {busiest:?}");
+            let expected = (now / 1_000) as usize * limit * 3 / 5;
+            assert!(
+                starts.len() >= expected.min(40_000),
+                "{limit}: too few, {}",
+                starts.len()
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_ends_with_the_epoch_and_unused_ones_are_removed() {
+        let (nodes, mut map) = cluster(3);
+        let token = load(&nodes[0], 1, KEY).unwrap();
+        // The shard leaves and comes back. Another node may have changed the key in between.
+        for (version, primary) in [(2, 1), (3, 0)] {
+            (map.version, map.shards[0].replica) = (version, None);
+            (map.shards[0].primary, map.shards[0].epoch) = (Some(primary), version as u32);
+            nodes[0].apply(&map);
+        }
+        let reply = run(&nodes[0], 1, &format!("FILL.SET {KEY} {token} old"));
+        assert_eq!(reply, "$-1\r\n");
+
+        let mut shard = Shard::new(1 << 16, 1);
+        for n in 0..100_000 {
+            shard.start_fill(n.to_string().as_bytes(), n, n, n + 100);
+        }
+        assert!(shard.fills() <= 400, "{} are left", shard.fills());
     }
 
     #[test]
@@ -1257,6 +1441,33 @@ mod tests {
         assign(&nodes, &mut map, 0);
         sync(&nodes);
         assert!(nodes[0].same_copy(&nodes[1], 0));
+    }
+
+    #[test]
+    fn a_token_does_not_survive_a_move_there_and_back() {
+        let (nodes, mut map) = cluster(3);
+        let missing = keys().find(|key| key != KEY).unwrap();
+        run(&nodes[0], 0, &format!("SET {KEY} 1"));
+        sync(&nodes);
+        let token = load(&nodes[0], 0, &missing).unwrap();
+        for (from, to) in [(0, 1), (1, 0)] {
+            map.version += 1;
+            map.shards[0].moving = true;
+            nodes.iter().for_each(|node| node.apply(&map));
+            sync(&nodes);
+            assert_eq!(state(&nodes[from], 0), ReplicaState::Drained);
+            map.shards[0].moving = false;
+            (map.shards[0].primary, map.shards[0].epoch) = (Some(to), map.shards[0].epoch + 1);
+            assign(&nodes, &mut map, from);
+            sync(&nodes);
+            assert!(nodes[0].peek(KEY.as_bytes()).is_some(), "the data was kept");
+            if to == 1 {
+                // The key is missing, so this changes nothing that node 0 could hear of.
+                run(&nodes[1], 0, &format!("DEL {missing}"));
+            }
+        }
+        let reply = run(&nodes[0], 0, &format!("FILL.SET {missing} {token} old"));
+        assert_eq!(reply, "$-1\r\n");
     }
 
     #[test]

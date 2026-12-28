@@ -22,6 +22,10 @@ expect 100 ttl greeting
 expect 1 del greeting
 expect "" get greeting
 expect 11058 cluster keyslot somekey
+token=$(cli fill.get user | tail -1)
+expect $'WAIT\n20' fill.get user
+expect OK fill.set user "$token" ann PX 60000
+expect $'HIT\nann' fill.get user
 head -c 1000000 /dev/zero | tr '\0' x | cli -x set big >/dev/null
 [ "$(cli get big | wc -c)" = 1000001 ] || { echo "FAIL: large value"; exit 1; }
 echo "smoke test passed"

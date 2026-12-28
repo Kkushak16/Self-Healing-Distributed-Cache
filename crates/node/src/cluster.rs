@@ -5,6 +5,7 @@ use crate::peer::{self, Link, Reply, Request, VERSION};
 use crate::raft::{self, Proposal, Raft, Store, VOTERS};
 use cache_core::cache::Cache;
 use cache_core::control::{Answer, Grant, HURRY_MS, Leader, RENEW_MS, Renew};
+use cache_core::latency::{Latency, PROBE_MS};
 use cache_core::map::{Nodes, PEER_PORT_OFFSET};
 use cache_core::swim::{Message, Swim};
 use openraft::async_runtime::WatchReceiver;
@@ -60,9 +61,11 @@ pub async fn join(
 
     let swim = Arc::new(Mutex::new(Swim::new(me, nodes.count(), seed)));
     tokio::spawn(gossip(socket, nodes.clone(), Arc::clone(&swim)));
+    let latency = Arc::new(Mutex::new(Latency::new(nodes.count())));
     for voter in 0..VOTERS {
         let link = Link::new(nodes.get(voter));
-        tokio::spawn(renew(Arc::clone(&cache), Arc::clone(&swim), link));
+        let (swim, latency) = (Arc::clone(&swim), Arc::clone(&latency));
+        tokio::spawn(renew(Arc::clone(&cache), swim, latency, link));
     }
     let replicators = Arc::new(Replicators(
         (0..nodes.count()).map(|_| Notify::new()).collect(),
@@ -75,6 +78,9 @@ pub async fn join(
             node,
             link,
         ));
+        // Not the same connection: a large batch of changes would make a healthy node look slow.
+        let link = Link::new(nodes.get(node));
+        tokio::spawn(probe(Arc::clone(&latency), node, link));
     }
     Ok(replicators)
 }
@@ -116,6 +122,11 @@ async fn serve_peer(
                 let reply = raft::handle(&control.raft, request).await;
                 reply.map_or(Reply::Failed, Reply::Raft)
             }
+            (Request::Probe, _) => {
+                // Takes the lock of every shard, as commands do.
+                cache.serving(mono());
+                Reply::Probed
+            }
             (Request::Renew(_) | Request::Raft(_), None) => Reply::Failed,
         };
         peer::write(&mut stream, &reply).await?;
@@ -123,7 +134,12 @@ async fn serve_peer(
 }
 
 /// Keeps asking one voter for a lease. Only the leader grants it.
-async fn renew(cache: Arc<Cache>, swim: Arc<Mutex<Swim>>, mut link: Link) {
+async fn renew(
+    cache: Arc<Cache>,
+    swim: Arc<Mutex<Swim>>,
+    latency: Arc<Mutex<Latency>>,
+    mut link: Link,
+) {
     let mut last = 0;
     loop {
         // Short sleeps, because a new map can make the next request urgent.
@@ -132,9 +148,25 @@ async fn renew(cache: Arc<Cache>, swim: Arc<Mutex<Swim>>, mut link: Link) {
         }
         last = mono();
         let failed = swim.lock().expect("a panic stops the node").failed();
-        let request = Request::Renew(cache.renewal(mono(), failed));
+        let slow = latency.lock().expect("a panic stops the node").slow();
+        let request = Request::Renew(cache.renewal(mono(), failed, slow));
         if let Ok(Reply::Grant(Some(grant))) = link.call(&request, ms(RENEW_MS)).await {
             cache.grant(&grant);
+        }
+    }
+}
+
+/// Measures how long one node takes to answer.
+async fn probe(latency: Arc<Mutex<Latency>>, node: usize, mut link: Link) {
+    loop {
+        sleep(ms(PROBE_MS)).await;
+        let sent = mono();
+        let reply = link.call(&Request::Probe, ms(1_000)).await;
+        let took = mono() - sent;
+        let mut latency = latency.lock().expect("a panic stops the node");
+        match reply {
+            Err(error) if error.kind() != io::ErrorKind::TimedOut => latency.forget(node),
+            _ => latency.record(node, took),
         }
     }
 }
@@ -253,9 +285,15 @@ async fn plan(control: Arc<Control>) {
             eprintln!("the control group stopped: {error}");
             std::process::exit(1);
         }
-        let next = control.lead(|leader, now| leader.plan(&control.store.map(), now));
-        if let Some((term, Some(map))) = next {
+        let next = control.lead(|leader, now| {
+            let map = leader.plan(&control.store.map(), now);
+            Some((map?, leader.avoided(now)))
+        });
+        if let Some((term, Some((map, avoided)))) = next {
             eprintln!("map {}: nodes {:?}", map.version, live(&map.runs));
+            if avoided.contains(&true) {
+                eprintln!("slow nodes: {avoided:?}");
+            }
             // Without a majority this may take forever. The loop must still notice a stopped Raft.
             let _ = timeout(ms(1_000), control.commit(Proposal { term, map })).await;
         }

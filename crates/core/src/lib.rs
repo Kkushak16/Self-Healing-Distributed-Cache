@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod control;
+pub mod latency;
 pub mod map;
 pub mod resp;
 pub mod rng;

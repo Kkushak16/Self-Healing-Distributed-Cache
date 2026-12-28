@@ -41,6 +41,7 @@ jobs:
       - run: python3 -m venv ~/venv && ~/venv/bin/pip install -q redis==8.2.1
       - run: ~/venv/bin/python scripts/cluster_test.py
       - run: ~/venv/bin/python scripts/failover_test.py
+      - run: ~/venv/bin/python scripts/overload_test.py
   model:
     runs-on: ubuntu-latest
     steps:

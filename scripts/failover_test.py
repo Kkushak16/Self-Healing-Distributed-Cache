@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Kills and pauses nodes of real clusters and checks what clients see (pip install redis).
 Run `cargo build --release` first. Every scenario has its own cluster of 3 nodes."""
-import multiprocessing, os, shutil, signal, socket, subprocess, sys, tempfile, time
+import multiprocessing, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 import redis
 from redis.cluster import ClusterNode, RedisCluster
@@ -27,13 +27,13 @@ def serving(node):
 
 
 class Cluster:
-    def __init__(self, first):
+    def __init__(self, first, options=()):
         self.ports = [first + n for n in range(NODES)]
         self.data = tempfile.mkdtemp()
         nodes = ",".join(f"127.0.0.1:{port}" for port in self.ports)
         self.commands = [
             [BINARY, "--listen", f"127.0.0.1:{port}", "--nodes", nodes, "--memory-mb", "128"]
-            + ["--data-dir", f"{self.data}/{port}"]
+            + ["--data-dir", f"{self.data}/{port}", *options]
             for port in self.ports
         ]
         self.processes = [self.start(n) for n in range(NODES)]
@@ -173,6 +173,64 @@ def rolling_restart(first, results):
         cluster.stop()
 
 
+def slow_node(first, victim, results):
+    """Stops a node for 300 of every 350 ms. It answers everything, but slowly, so its lease goes on.
+    The others must notice, and it must hand over its shards without losing a write."""
+    cluster = Cluster(first)
+    end = threading.Event()
+
+    def stutter():
+        while not end.is_set():
+            cluster.processes[victim].send_signal(signal.SIGSTOP)
+            time.sleep(0.3)
+            cluster.processes[victim].send_signal(signal.SIGCONT)
+            time.sleep(0.05)
+
+    thread = threading.Thread(target=stutter)
+    try:
+        cluster.wait(cluster.replicated)
+        client = RedisCluster(host="127.0.0.1", port=first, protocol=2)
+        shards = one_key_per_shard()
+        healthy = cluster.direct[(victim + 1) % NODES]
+
+        def owned():
+            slots = healthy.execute_command("CLUSTER SLOTS")
+            ports = [value[2][1] if isinstance(value, list) else value["primary"][1] for value in (
+                slots.values() if isinstance(slots, dict) else slots)]
+            return ports.count(cluster.ports[victim])
+
+        def slowest():
+            times = []
+            for key in shards:
+                start = time.monotonic()
+                assert client.get(key) == b"kept"
+                times.append(time.monotonic() - start)
+            return max(times) * 1000
+
+        assert all(client.set(key, "kept") for key in shards) and owned()
+        start = time.monotonic()
+        thread.start()
+        before = slowest()
+        cluster.wait(lambda: owned() == 0, 20)
+        moved = time.monotonic() - start
+        slowest()  # The client learns the new owners.
+        after = slowest()
+        assert before > 100 and after < 100, f"slowest read: {before:.0f} ms, then {after:.0f} ms"
+        end.set()
+        thread.join()
+        cluster.wait(cluster.healed, 60)
+        slowest()
+        results.put(
+            f"slow node {victim}: lost its shards after {moved:.1f} s, "
+            f"slowest read {before:.0f} ms before and {after:.0f} ms after"
+        )
+    finally:
+        end.set()
+        if thread.is_alive():
+            thread.join()
+        cluster.stop()
+
+
 def restart(first, results):
     """Every node stops. The control group must remember its map, and the data is gone."""
     cluster = Cluster(first)
@@ -198,18 +256,21 @@ def restart(first, results):
 def main():
     results = multiprocessing.Queue()
     # Any of the 3 nodes can lead the control group, so each one fails once.
-    for how in [signal.SIGKILL, signal.SIGSTOP]:
+    for how in [signal.SIGKILL, signal.SIGSTOP, None]:
         runs = [
             multiprocessing.Process(target=scenario, args=(FIRST + 10 * victim, victim, how, results))
+            if how
+            else multiprocessing.Process(target=slow_node, args=(FIRST + 10 * victim, victim, results))
             for victim in range(NODES)
         ]
-        extra = restart if how == signal.SIGKILL else rolling_restart
-        runs.append(multiprocessing.Process(target=extra, args=(FIRST + 10 * NODES, results)))
+        extra = {signal.SIGKILL: restart, signal.SIGSTOP: rolling_restart}.get(how)
+        if extra:
+            runs.append(multiprocessing.Process(target=extra, args=(FIRST + 10 * NODES, results)))
         [run.start() for run in runs]
         [run.join() for run in runs]
         if any(run.exitcode for run in runs):
             sys.exit("failover test failed")
-    for _ in range(2 * NODES + 2):
+    for _ in range(3 * NODES + 2):
         print(results.get())
     print("failover test passed")
 

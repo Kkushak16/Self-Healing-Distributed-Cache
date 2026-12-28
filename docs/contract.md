@@ -1,6 +1,6 @@
 # Contract
 
-What the cache promises, which failures it is designed to survive, and what it does not promise. Each promise names the check that tests it. P1 to P4 are tested now. P5 is still to be built.
+What the cache promises, which failures it is designed to survive, and what it does not promise. Each promise names the check that tests it. All of them are tested now.
 
 ## Terms
 
@@ -20,7 +20,7 @@ What the cache promises, which failures it is designed to survive, and what it d
 | The network splits | Only the side with a control majority can keep serving |
 | Messages are lost, delayed, repeated or reordered | No effect on the promises below |
 | A process pauses for seconds | It finds its lease expired and stops serving |
-| A node is slow but alive | Reported as degraded, then its shards are moved (not built yet) |
+| A node is slow but alive | The other nodes notice, and its shards move to healthy nodes without losing writes |
 | The control leader fails | A new leader is elected; serving continues if this takes less than the remaining lease time |
 
 ## Assumptions
@@ -39,7 +39,8 @@ What the cache promises, which failures it is designed to survive, and what it d
 | P2 | A failover loses only recent writes: those acknowledged within the last 3 seconds before the old primary stopped serving | The simulation compares each promoted copy with all confirmed writes; [real processes](../scripts/failover_test.py) are killed and paused |
 | P3 | A copy that is not up to date is never promoted. If no good copy exists, the shard restarts empty | Checked at every promotion in the simulation |
 | P4 | When faults stop, both copies of a shard become identical, ignoring expired keys | Checksums of both copies of every shard at the end of each simulation; [real nodes](../scripts/failover_test.py) are killed one after the other |
-| P5 | Clients that use the fill commands start at most a configured number of database loads per second | Later: counted at a fake database |
+| P5 | Clients that load only with a token from the fill commands start at most `--fill-limit` database loads in any second for each node | Tests of the limit; [counted at a simulated database](../scripts/overload_test.py) while real nodes are killed |
+| P6 | A value loaded with a token is never stored if the key was written or deleted after the token was issued, unless a failover lost that write | Checked at every fill in the simulation |
 
 P2 relies on the replica being less than 1 second behind when the last lease was requested, plus the 2-second lease. See [Protocol](protocol.md#replication).
 
@@ -51,3 +52,4 @@ P2 relies on the replica being less than 1 second behind when the last lease was
 - **Availability without a control majority.** If two of the three control nodes are down, every primary stops serving within 2 seconds. The application must then use its database directly.
 - **Exact expiry.** Expiry uses the time of day, so after a failover it can be off by the difference between two nodes' clocks.
 - **Database protection for plain `GET`.** A plain miss returns nil, and the cache cannot see what the client does next.
+- **An answer for every request.** With the fill commands, requests can fail while the cache recovers. That is the price for a database that keeps working.
