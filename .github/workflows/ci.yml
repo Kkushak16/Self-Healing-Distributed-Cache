@@ -42,6 +42,15 @@ jobs:
       - run: ~/venv/bin/python scripts/cluster_test.py
       - run: ~/venv/bin/python scripts/failover_test.py
       - run: ~/venv/bin/python scripts/overload_test.py
+  chaos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: scripts/demo.sh --check
+      # For slow links. Root, because these machines allow no user namespaces.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"
+      - run: sudo target/demo-venv/bin/python scripts/chaos_test.py 60 ${{ github.run_number }}
   model:
     runs-on: ubuntu-latest
     steps:

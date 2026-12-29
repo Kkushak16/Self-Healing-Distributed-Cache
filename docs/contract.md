@@ -35,8 +35,8 @@ What the cache promises, which failures it is designed to survive, and what it d
 
 | # | Promise | How it is checked |
 |---|---|---|
-| P1 | At most one node holds the right to serve a shard at any moment | Checked after every step of the [simulation](../crates/core/tests/simulation.rs); [formal model](../model/lease.qnt) of the lease rules |
-| P2 | A failover loses only recent writes: those acknowledged within the last 3 seconds before the old primary stopped serving | The simulation compares each promoted copy with all confirmed writes; [real processes](../scripts/failover_test.py) are killed and paused |
+| P1 | At most one node holds the right to serve a shard at any moment | Checked after every step of the [simulation](../crates/core/tests/simulation.rs); [formal model](../model/lease.qnt) of the lease rules; [random faults on real processes](../scripts/chaos_test.py) |
+| P2 | A failover loses only recent writes: those acknowledged within the last 3 seconds before the old primary stopped serving | The simulation compares each promoted copy with all confirmed writes; so does the [test with random faults](../scripts/chaos_test.py) on real processes, whose network links are really cut |
 | P3 | A copy that is not up to date is never promoted. If no good copy exists, the shard restarts empty | Checked at every promotion in the simulation |
 | P4 | When faults stop, both copies of a shard become identical, ignoring expired keys | Checksums of both copies of every shard at the end of each simulation; [real nodes](../scripts/failover_test.py) are killed one after the other |
 | P5 | Clients that load only with a token from the fill commands start at most `--fill-limit` database loads in any second for each node | Tests of the limit; [counted at a simulated database](../scripts/overload_test.py) while real nodes are killed |

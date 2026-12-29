@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Self-healing cache</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: light-dark(#f5f5f4, #111111);
+    --surface: light-dark(#ffffff, #191919);
+    --line: light-dark(#e4e4e2, #333333);
+    --text: light-dark(#191919, #efefef);
+    --muted: light-dark(#666666, #9c9c9c);
+    --series: light-dark(#257de0, #338ced);
+    --copy: light-dark(#84b9f3, #1757ac);
+    --good: #0aac23; --warning: #fbb315; --critical: #dc3c3d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: var(--page); color: var(--text); font: 14px/1.45 system-ui, sans-serif; }
+  main { max-width: 1160px; margin: 0 auto; display: grid; gap: 16px; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 24px; align-items: center; justify-content: space-between; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 14px; margin: 0; }
+  p { margin: 0; color: var(--muted); }
+  section, .node { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 14px; min-width: 0; }
+  .row { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+  .charts { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+  button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:focus-visible { outline: 2px solid var(--series); outline-offset: 2px; }
+  button:disabled { opacity: .4; cursor: default; }
+  .node { display: grid; gap: 10px; align-content: start; }
+  .node header { gap: 8px; }
+  .status { display: inline-flex; gap: 6px; align-items: center; white-space: nowrap; }
+  .status svg { width: 12px; height: 12px; }
+  .cells { display: flex; flex-wrap: wrap; gap: 2px; height: 58px; align-content: start; overflow: hidden; }
+  .cell { width: 10px; height: 10px; border-radius: 2px; background: var(--series); }
+  .cell.copy { background: var(--copy); }
+  .cell.filling { background: none; border: 1.5px solid var(--copy); }
+  .buttons, .legend { display: flex; flex-wrap: wrap; gap: 6px; }
+  .legend { gap: 6px 18px; color: var(--muted); }
+  .legend span { display: inline-flex; gap: 6px; align-items: center; }
+  .chart { position: relative; }
+  .chart svg { display: block; width: 100%; height: 150px; margin-top: 8px; }
+  .chart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .now { font-size: 24px; font-weight: 600; }
+  .tip { position: absolute; top: 60px; padding: 4px 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; pointer-events: none; white-space: nowrap; }
+  ol { margin: 8px 0 0; padding: 0; list-style: none; max-height: 190px; overflow: auto; }
+  li, td, th { font-variant-numeric: tabular-nums; padding: 2px 0; }
+  time { color: var(--muted); margin-right: 10px; }
+  .table { max-height: 300px; overflow: auto; margin-top: 8px; }
+  table { border-collapse: collapse; } td, th { text-align: right; padding-right: 24px; font-weight: normal; }
+  #offline { color: var(--text); border-color: var(--critical); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>Self-healing cache</h1>
+      <p id="summary">Connecting</p>
+    </div>
+    <div class="buttons">
+      <button id="protection" aria-pressed="true">Database protection</button>
+      <button id="killall">Kill all nodes</button>
+      <button id="restore">Restore all nodes</button>
+    </div>
+  </header>
+  <section id="offline" role="alert" hidden>The demo does not answer. Is scripts/demo.sh still running?</section>
+  <div class="row" id="nodes"></div>
+  <div class="legend">
+    <span><i class="cell"></i>Shard served by this node</span>
+    <span><i class="cell copy"></i>Complete copy</span>
+    <span><i class="cell filling"></i>Copy not complete yet</span>
+  </div>
+  <div class="row charts" id="charts"></div>
+  <section>
+    <h2>What happened</h2>
+    <ol id="log" aria-live="polite"></ol>
+  </section>
+  <details>
+    <summary>Numbers of the last two minutes</summary>
+    <div class="table"><table>
+      <thead><tr><th>Time</th><th>Database loads</th><th>Hit rate</th><th>Failed requests</th></tr></thead>
+      <tbody id="table"></tbody>
+    </table></div>
+  </details>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const make = (tag, props = {}, ...children) => {
+  const element = Object.assign(document.createElement(tag), props);
+  element.append(...children);
+  return element;
+};
+const draw = (tag, attributes = {}, text = "") => {
+  const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) element.setAttribute(name, value);
+  element.textContent = text;
+  return element;
+};
+const clock = at => new Date(at * 1000).toLocaleTimeString([], { hour12: false });
+const send = async (path, body) => {
+  await fetch(path, { method: "POST", headers: { "X-Demo": "1" }, body: JSON.stringify(body) }).catch(() => {});
+  refresh();
+};
+let state;
+
+// A status is never shown by its colour alone.
+const ICONS = {
+  running: ["Running", "--good", "M2 6.5 5 9.5 10 3"],
+  killed: ["Killed", "--critical", "M2.5 2.5 9.5 9.5 M9.5 2.5 2.5 9.5"],
+  paused: ["Paused", "--warning", "M4 2V10 M8 2V10"],
+  slow: ["Slow", "--warning", "M6 2V6.5L9 8.5"],
+  silent: ["No answer", "--warning", "M2 6H10"],
+};
+const ACTIONS = [["kill", "Kill"], ["restart", "Restart"], ["pause", "Pause"], ["slow", "Slow"], ["resume", "Resume"]];
+const ALLOWED = { running: ["kill", "pause", "slow"], paused: ["kill", "resume"], slow: ["kill", "resume"], killed: ["restart"] };
+
+const cards = [];
+function showNodes() {
+  state.nodes.forEach((node, n) => {
+    if (!cards[n]) {
+      const card = cards[n] = { status: make("span", { className: "status" }), cells: make("div", { className: "cells" }), count: make("p"), buttons: {} };
+      const buttons = make("div", { className: "buttons" });
+      for (const [action, label] of ACTIONS) {
+        const button = card.buttons[action] = make("button", { textContent: label });
+        button.setAttribute("aria-label", `${label}: node ${n}`);
+        button.onclick = () => send("/node", { node: n, action });
+        buttons.append(button);
+      }
+      $("nodes").append(make("div", { className: "node" }, make("header", {}, make("h2", { textContent: `Node ${n}` }), card.status), card.count, card.cells, buttons));
+    }
+    const card = cards[n];
+    const [label, color, path] = ICONS[node.condition === "running" && !node.answers ? "silent" : node.condition];
+    if (card.label !== label) {
+      card.label = label;
+      const icon = draw("svg", { viewBox: "0 0 12 12", "aria-hidden": "true" });
+      icon.append(draw("path", { d: path, fill: "none", stroke: `var(${color})`, "stroke-width": 2, "stroke-linecap": "round" }));
+      card.status.replaceChildren(icon, label);
+    }
+    const kinds = state.shards.flatMap(shard => shard.primary === n ? [""] : shard.replica === n ? [shard.ready ? "copy" : "filling"] : []).sort();
+    const serves = kinds.filter(kind => !kind).length;
+    card.count.textContent = `Serves ${serves} shards, copies ${kinds.length - serves}`;
+    card.cells.replaceChildren(...kinds.map(kind => make("i", { className: `cell ${kind}` })));
+    for (const [action, button] of Object.entries(card.buttons)) button.hidden = !ALLOWED[node.condition].includes(action);
+  });
+}
+
+const CHARTS = [
+  { key: "loads", title: "Database loads per second", unit: "", least: 120, line: () => [state.capacity, `Database limit ${state.capacity}`] },
+  { key: "hits", title: "Requests answered from the cache", unit: "%", least: 100 },
+  { key: "failed", title: "Failed requests per second", unit: "", least: 10 },
+];
+const SECONDS = 120, HEIGHT = 150, LEFT = 40, BOTTOM = 18;
+const format = (chart, value) => Math.round(value).toLocaleString("en") + chart.unit;
+function addChart(chart) {
+  chart.svg = draw("svg", { role: "img" });
+  chart.now = make("div", { className: "now" });
+  chart.tip = make("div", { className: "tip", hidden: true });
+  const box = make("section", { className: "chart" }, make("h2", { textContent: chart.title }), chart.now, chart.svg, chart.tip);
+  box.onpointermove = event => { chart.x = event.clientX - chart.svg.getBoundingClientRect().left; showChart(chart); };
+  box.onpointerleave = () => { chart.x = null; showChart(chart); };
+  $("charts").append(box);
+}
+function showChart(chart) {
+  const points = state.seconds, last = points.at(-1);
+  if (!last) return;
+  const width = chart.svg.clientWidth;
+  // Round steps, so that the labels are round numbers.
+  const highest = Math.max(chart.least, ...points.map(point => point[chart.key]));
+  const step = [5, 10, 20, 50, 100, 200, 500, 1000, 2000].find(step => highest / step <= 4) ?? 5000;
+  const top = Math.ceil(highest / step) * step;
+  const x = at => width - 6 - (last.at - at) / SECONDS * (width - LEFT - 6);
+  const y = value => 8 + (1 - value / top) * (HEIGHT - BOTTOM - 8);
+  const parts = [];
+  for (let value = 0; value <= top; value += step) {
+    parts.push(draw("line", { x1: LEFT, x2: width, y1: y(value), y2: y(value), stroke: "var(--line)" }));
+    parts.push(draw("text", { x: LEFT - 6, y: y(value) + 4, "text-anchor": "end" }, format(chart, value)));
+  }
+  for (const ago of [120, 60]) parts.push(draw("text", { x: x(last.at - ago), y: HEIGHT - 3, "text-anchor": ago === 120 ? "start" : "middle" }, `${ago} s ago`));
+  parts.push(draw("text", { x: width - 2, y: HEIGHT - 3, "text-anchor": "end" }, "now"));
+  if (chart.line) {
+    const [value, label] = chart.line();
+    parts.push(draw("line", { x1: LEFT, x2: width, y1: y(value), y2: y(value), stroke: "var(--muted)", "stroke-width": 1.5, "stroke-dasharray": "6 4" }));
+    parts.push(draw("text", { x: LEFT + 6, y: y(value) - 5 }, label));
+  }
+  const path = points.map((point, i) => `${i ? "L" : "M"}${x(point.at).toFixed(1)} ${y(point[chart.key]).toFixed(1)}`).join("");
+  parts.push(draw("path", { d: path, fill: "none", stroke: "var(--series)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+  chart.tip.hidden = chart.x == null;
+  if (chart.x != null) {
+    const near = points.reduce((a, b) => Math.abs(x(a.at) - chart.x) <= Math.abs(x(b.at) - chart.x) ? a : b);
+    parts.push(draw("line", { x1: x(near.at), x2: x(near.at), y1: 8, y2: HEIGHT - BOTTOM, stroke: "var(--muted)" }));
+    parts.push(draw("circle", { cx: x(near.at), cy: y(near[chart.key]), r: 5, fill: "var(--series)", stroke: "var(--surface)", "stroke-width": 2 }));
+    chart.tip.textContent = `${clock(near.at)}  ${format(chart, near[chart.key])}`;
+    chart.tip.style.left = `${Math.max(8, Math.min(x(near.at) - 40, width - 90))}px`;
+  }
+  chart.svg.replaceChildren(...parts);
+  chart.now.textContent = format(chart, last[chart.key]);
+  chart.svg.setAttribute("aria-label", `${chart.title}, last two minutes. Now ${format(chart, last[chart.key])}.`);
+}
+
+function show() {
+  showNodes();
+  CHARTS.forEach(showChart);
+  const good = state.shards.filter(shard => shard.ready).length;
+  const copies = state.nodes.some(node => node.answers) ? `${good} of 64 shards have two good copies` : "No node answers";
+  $("summary").textContent = `${copies}. Clients send ${state.rate} requests per second.`;
+  $("protection").setAttribute("aria-pressed", state.protected);
+  $("protection").textContent = `Database protection: ${state.protected ? "on" : "off"}`;
+  const newest = state.log[0]?.at;
+  if ($("log").newest !== newest) {
+    $("log").newest = newest;
+    $("log").replaceChildren(...state.log.map(entry => make("li", {}, make("time", { textContent: clock(entry.at) }), entry.text)));
+  }
+  $("table").replaceChildren(...state.seconds.toReversed().map(point =>
+    make("tr", {}, ...[clock(point.at), point.loads, `${Math.round(point.hits)}%`, point.failed].map(value => make("td", { textContent: value })))));
+}
+
+async function refresh() {
+  try {
+    const reply = await fetch("/state");
+    state = await reply.json();
+    $("offline").hidden = true;
+    show();
+  } catch (error) {
+    $("offline").hidden = false;
+    console.error(error);
+  }
+}
+$("protection").onclick = () => send("/protected", !state.protected);
+$("killall").onclick = () => state.nodes.forEach((node, n) => node.condition !== "killed" && send("/node", { node: n, action: "kill" }));
+$("restore").onclick = () => state.nodes.forEach((node, n) => node.condition !== "running" && send("/node", { node: n, action: node.condition === "killed" ? "restart" : "resume" }));
+CHARTS.forEach(addChart); // All of them before the first is drawn, because they share the width.
+refresh();
+setInterval(refresh, 500);
+</script>
+</body>
+</html>

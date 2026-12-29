@@ -49,6 +49,24 @@ impl ShardMap {
         }
     }
 
+    /// The answer to `INFO shards`: one line for each shard, for tests and the dashboard.
+    pub fn text(&self) -> String {
+        let mut out = format!("# Shards\r\nmap_version:{}\r\n", self.version);
+        for (shard, a) in self.shards.iter().enumerate() {
+            let node = |n: Option<usize>| n.map_or(String::new(), |n| n.to_string());
+            out += &format!(
+                "shard{shard}:epoch={},born={},primary={},replica={},ready={},moving={}\r\n",
+                a.epoch,
+                a.born,
+                node(a.primary),
+                node(a.replica.map(|r| r.node)),
+                u8::from(a.replica.is_some_and(|r| r.ready)),
+                u8::from(a.moving),
+            );
+        }
+        out
+    }
+
     /// The slots a node serves, as first and last slot of each unbroken range.
     fn ranges(&self, node: usize) -> Vec<(u16, u16)> {
         let mut ranges: Vec<(u16, u16)> = Vec::new();

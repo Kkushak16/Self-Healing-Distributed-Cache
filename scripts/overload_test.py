@@ -124,7 +124,11 @@ async def clients(cluster, port, protected, everything):
     await connection.aclose()
     before = sum(at < start + FAIL_AT for at in db.arrivals) / FAIL_AT
     slow_until = max((at - start - FAIL_AT for at in db.timeouts), default=0)
-    return before, db.busiest_second(), len(db.timeouts), slow_until, sum(failed.values())
+    loads = collections.Counter(int(at - start) for at in db.arrivals)
+    # The last second in which fewer than 90% of the requests got their value from the cache.
+    poor = [s for s in range(FAIL_AT, END) if answered[s] - loads[s] < 0.9 * RATE]
+    recovered = max(poor, default=FAIL_AT - 1) + 1 - FAIL_AT
+    return before, db.busiest_second(), len(db.timeouts), slow_until, sum(failed.values()), recovered
 
 
 def scenario(first, protected, everything, results):
@@ -150,12 +154,13 @@ def main():
         sys.exit("overload test failed")
     limit = FILL_LIMIT * failover_test.NODES
     print(f"{RATE} requests/s, {KEYS} keys. The database handles {DB_CAPACITY} loads/s. Limit: {limit}.")
-    for everything, protected, before, busiest, timeouts, slow, failed in sorted(results.get() for _ in runs):
+    for everything, protected, before, busiest, timeouts, slow, failed, recovered in sorted(results.get() for _ in runs):
         print(
             f"{'all nodes killed' if everything else 'one node killed ':16}  "
             f"{'fill commands' if protected else 'plain GET/SET'}:  "
             f"loads/s before {before:3.0f}, busiest second {busiest:4}, "
-            f"database timeouts {timeouts:5} (last after {slow:4.1f} s), failed requests {failed}"
+            f"database timeouts {timeouts:5} (last after {slow:4.1f} s), failed requests {failed}, "
+            + (f"hit rate 90% again after {recovered} s" if recovered < END - FAIL_AT else "hit rate stays under 90%")
         )
         if protected:
             # The limit holds when the nodes give out tokens. Delays on the way to the clients can

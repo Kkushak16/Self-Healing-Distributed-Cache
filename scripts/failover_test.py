@@ -27,8 +27,8 @@ def serving(node):
 
 
 class Cluster:
-    def __init__(self, first, options=()):
-        self.ports = [first + n for n in range(NODES)]
+    def __init__(self, first, options=(), count=NODES):
+        self.ports = [first + n for n in range(count)]
         self.data = tempfile.mkdtemp()
         nodes = ",".join(f"127.0.0.1:{port}" for port in self.ports)
         self.commands = [
@@ -36,7 +36,7 @@ class Cluster:
             + ["--data-dir", f"{self.data}/{port}", *options]
             for port in self.ports
         ]
-        self.processes = [self.start(n) for n in range(NODES)]
+        self.processes = [self.start(n) for n in range(count)]
         self.direct = [redis.Redis(port=port, protocol=2, socket_timeout=0.3) for port in self.ports]
         self.owner = {}
 
@@ -73,13 +73,13 @@ class Cluster:
         """One attempt. Returns whether a node confirmed the write."""
         node = self.owner.get(key, 0)
         if node == skip:
-            node = (node + 1) % NODES
+            node = (node + 1) % len(self.ports)
         try:
             return bool(self.direct[node].set(key, value))
         except redis.exceptions.MovedError as moved:
             self.owner[key] = moved.port - self.ports[0]
         except redis.RedisError:
-            self.owner[key] = (node + 1) % NODES
+            self.owner[key] = (node + 1) % len(self.ports)
         return False
 
     def stop(self):

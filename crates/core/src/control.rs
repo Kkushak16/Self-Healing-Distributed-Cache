@@ -335,6 +335,31 @@ impl Leader {
                 });
             }
         }
+        // The last free room can be on the primary of the shard that needs it. Then another shard's
+        // copy goes there, and its old place becomes free. One without data yet, if possible.
+        for i in 0..next.shards.len() {
+            let shard = &next.shards[i];
+            let Some(room) = shard.primary.filter(|&n| copies[n] < capacity) else {
+                continue;
+            };
+            if shard.replica.is_some() {
+                continue;
+            }
+            let others = next.shards.iter().enumerate().filter_map(|(j, other)| {
+                let replica = other.replica.filter(|r| r.node != room)?;
+                (other.primary != Some(room) && !other.moving).then_some((j, replica))
+            });
+            if let Some((j, old)) = others.min_by_key(|(_, replica)| replica.ready) {
+                copies[room] += 1;
+                for (shard, node) in [(j, room), (i, old.node)] {
+                    next.shards[shard].replica = Some(Replica {
+                        node,
+                        since: next.version + 1,
+                        ready: false,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -661,6 +686,23 @@ mod tests {
         }
         let most = copies_per_node(copies.len());
         assert!(copies.iter().all(|&n| n <= most), "{copies:?}");
+    }
+
+    /// With one node gone, the others have room for all copies, but in some cases only just.
+    #[test]
+    fn every_shard_gets_a_new_copy_when_a_node_is_gone() {
+        for nodes in 3..=16 {
+            for victim in 0..nodes {
+                let (mut leader, mut map) = placed(nodes);
+                for now in (100..30_000).step_by(100) {
+                    let live = (0..nodes).filter(|&n| n != victim || now < 5_000);
+                    step(&mut leader, &mut map, now, live, &[], now % 500 == 0);
+                }
+                let good = |shard: &&Assignment| shard.replica.is_some_and(|r| r.ready);
+                let count = map.shards.iter().filter(good).count();
+                assert_eq!(count, 64, "node {victim} of {nodes} is gone");
+            }
+        }
     }
 
     #[test]

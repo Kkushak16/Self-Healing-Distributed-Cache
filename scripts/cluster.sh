@@ -7,7 +7,8 @@ count=${1:-3} first=${2:-7001}
 nodes=$(seq -s, -f "127.0.0.1:%.0f" "$first" $((first + count - 1)))
 cargo build --release --locked -p cache-node
 data=$(mktemp -d)
-trap 'kill $(jobs -p) 2>/dev/null; wait; rm -rf "$data"' EXIT
+# Waits for each node by its ID: a plain `wait` here sometimes never ends in bash 5.3.
+trap 'pids=$(jobs -p); kill $pids 2>/dev/null || true; for p in $pids; do wait "$p" || true; done; rm -rf "$data"' EXIT
 for node in ${nodes//,/ }; do
     target/release/cache-node --listen "$node" --nodes "$nodes" --data-dir "$data/$node" \
         --memory-mb "${MEMORY_MB:-128}" &

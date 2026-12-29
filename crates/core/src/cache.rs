@@ -756,6 +756,9 @@ impl Cache {
             }
             // Help texts for redis-cli, which accepts an empty list.
             (b"COMMAND", _) => resp::array(out, 0),
+            (b"INFO", [section]) if section.eq_ignore_ascii_case(b"SHARDS") => {
+                resp::bulk(out, self.map().text().as_bytes());
+            }
             (b"INFO", _) => resp::bulk(out, self.info().as_bytes()),
             (
                 b"FILL.GET" | b"FILL.SET" | b"GET" | b"SET" | b"DEL" | b"EXISTS" | b"TTL" | b"PTTL"
@@ -986,6 +989,20 @@ mod tests {
             });
         }
         (caches, map)
+    }
+
+    #[test]
+    fn a_node_tells_what_it_knows_about_every_shard() {
+        let (nodes, _) = cluster(3);
+        let text = run(&nodes[1], 0, "INFO shards");
+        assert!(
+            text.contains("\r\nshard1:epoch=1,born=1,primary=1,replica=2,ready=0,moving=0\r\n")
+        );
+        assert_eq!(text.matches("shard").count(), 64);
+        let alone = run(&standalone(), 0, "info SHARDS");
+        assert!(
+            alone.contains("\r\nshard0:epoch=1,born=1,primary=0,replica=,ready=0,moving=0\r\n")
+        );
     }
 
     /// Sends everything that waits for replicas.

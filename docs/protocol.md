@@ -12,7 +12,7 @@ Clients speak RESP2, the Redis protocol, and find nodes the way Redis Cluster cl
 |---|---|
 | Data | `GET`, `SET` with `EX`, `PX`, `EXAT` or `PXAT`, `DEL`, `EXISTS`, `TTL`, `PTTL`, `EXPIRE`, `PEXPIRE` |
 | Cluster | `CLUSTER SLOTS`, `CLUSTER SHARDS`, `CLUSTER NODES`, `CLUSTER INFO`, `CLUSTER MYID`, `CLUSTER KEYSLOT` |
-| Connection | `PING`, `HELLO 2`, `CLIENT SETINFO`, `COMMAND`, `INFO` |
+| Connection | `PING`, `HELLO 2`, `CLIENT SETINFO`, `COMMAND`, `INFO`, and `INFO shards` for the shard map as this node knows it |
 | Fill | `FILL.GET`, `FILL.SET` |
 
 | Reply | When |
@@ -86,7 +86,7 @@ It reads the lease before each batch of commands and checks it again just before
    - Otherwise a healthy node becomes primary with an **empty** shard. An empty shard causes misses; an outdated copy would return old values.
 3. The control nodes learn the new map through Raft, and the others with their next renewal, at most 500 ms later. Clients learn it from `MOVED` or `CLUSTER SLOTS`.
 
-The same map gives the shard a new replica, which starts as `syncing` and gets a copy.
+The same map gives the shard a new replica, which starts as `syncing` and gets a copy. If only the shard's own primary has room left, the replica of another shard goes there, and this shard gets the place that becomes free. If possible, that is a replica without data yet. Otherwise the other shard has only one copy until its new one is ready.
 
 ### Planned moves
 
