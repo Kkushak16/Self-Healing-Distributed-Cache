@@ -130,6 +130,12 @@ class Client(threading.Thread):
 def faults(cluster, rng, end, counts):
     """Starts a fault every few seconds. Each one ends by itself."""
     timers = []
+    kinds = ["crash", "cut and crash", "pause", "isolated", "mute", "pair", "split", "stutter"]
+    try:
+        sh("tc qdisc add dev eth0 root netem delay 1ms; tc qdisc del dev eth0 root", 0)
+        kinds.append("slow network")
+    except subprocess.CalledProcessError:
+        print("this kernel cannot delay packets (sch_netem), so no slow networks", flush=True)
 
     def later(delay, action):
         timer = threading.Timer(delay, action)
@@ -141,7 +147,7 @@ def faults(cluster, rng, end, counts):
         node = rng.randrange(NODES)
         # Often about as long as a lease, where mistakes would show.
         long = rng.choice([rng.uniform(0.2, 6), rng.uniform(1.8, 2.8), rng.uniform(4, 8)])
-        kind = rng.choice(["crash", "cut and crash", "pause", "isolated", "mute", "pair", "split", "slow network", "stutter"])
+        kind = rng.choice(kinds)
         others = [n for n in range(NODES) if n != node]
         if kind in ("crash", "pause", "stutter", "cut and crash"):
             if node in busy:

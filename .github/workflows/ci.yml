@@ -48,8 +48,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
       - run: scripts/demo.sh --check
-      # For slow links. Root, because these machines allow no user namespaces.
-      - run: sudo apt-get update -qq && sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"
+      # Root, because these machines allow no user namespaces.
       - run: sudo target/demo-venv/bin/python scripts/chaos_test.py 60 ${{ github.run_number }}
   model:
     runs-on: ubuntu-latest
