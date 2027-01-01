@@ -45,7 +45,7 @@ redis-cli get greeting
 
 It listens on `127.0.0.1:6379` unless you pass `--listen`. There is no authentication, so use only a private address.
 
-Working commands: `GET`, `SET` (with `EX`, `PX`, `EXAT`, `PXAT`), `DEL`, `EXISTS`, `TTL`, `PTTL`, `EXPIRE`, `PEXPIRE`, `FILL.GET`, `FILL.SET`, `PING`, `HELLO 2`, `INFO`, `COMMAND`, and `CLUSTER` with `SLOTS`, `SHARDS`, `NODES`, `INFO`, `MYID` or `KEYSLOT`. As in Redis Cluster, all keys in one command must be in the same slot.
+Working commands: `GET`, `SET` (with `EX`, `PX`, `EXAT`, `PXAT`), `DEL`, `EXISTS`, `TTL`, `PTTL`, `EXPIRE`, `PEXPIRE`, `FILL.GET`, `FILL.SET`, `WAIT`, `PING`, `HELLO 2`, `INFO`, `COMMAND`, and `CLUSTER` with `SLOTS`, `SHARDS`, `NODES`, `INFO`, `MYID` or `KEYSLOT`. As in Redis Cluster, all keys in one command must be in the same slot.
 
 **Memory:** each shard has a fixed pool of 128-byte slots, and long entries span several. The pool cannot fragment, so the limit holds for any mix of sizes. `scripts/memory.py` checks this by filling a server with twice its limit, five times, with values from 8 bytes to 100 KB. With a 256 MB limit the process stayed at 262 MB. An earlier version with ordinary allocations reached 526 MB in the same test.
 
@@ -66,9 +66,11 @@ Each node answers `MOVED` for slots that it does not serve.
 
 A write is confirmed before the copy has it, so a crash can lose the most recent ones. The [contract](docs/contract.md) gives the limits.
 
+**Safer writes:** send `WAIT 1 200` on the same connection after a write. The reply is 1 once the copy has the write, and 0 if that takes more than 200 ms. After a 1, a failover does not lose the write, unless the shard has no good copy left and restarts empty. In the failover test, one client wrote this way until its node was killed or paused. All 16,159 writes of six such failures were still there. A write with its `WAIT` took 0.16 to 0.20 ms (median) on an otherwise idle cluster.
+
 **Slow nodes:** the same test also stops a node for 300 of every 350 ms. Such a node still renews its lease, but clients wait. The others notice, and it hands over all its shards. That took 2 to 3 seconds, and the slowest of 64 reads fell from over 300 ms to under 10 ms.
 
-**Random faults:** `scripts/chaos_test.py` gives five real nodes a network of their own. For a minute, it crashes, pauses and slows down nodes, cuts links in one or both directions, splits the cluster and delays messages, often several at once. Eight clients check every answer against the [contract](docs/contract.md): only writes from the last 3 seconds may be missing, and a lost write never comes back. Then the cluster must heal within a minute; it took 12 to 30 seconds. The oldest write that a failover lost was made 1.9 seconds before the old primary's last answer. To check the test itself, I planted three bugs: nodes that ignore the end of their lease, promotion of incomplete copies, and promotion of copies that had fallen behind. It found each of them, although not with every seed.
+**Random faults:** `scripts/chaos_test.py` gives five real nodes a network of their own. For a minute, it crashes, pauses and slows down nodes, cuts links in one or both directions, splits the cluster and delays messages, often several at once. Eight clients check every answer against the [contract](docs/contract.md): only writes from the last 3 seconds may be missing, and a lost write never comes back. Then the cluster must heal within a minute; it took 12 to 30 seconds. The oldest write that a failover lost was made 1.9 seconds before the old primary's last answer. To check the test itself, I planted three bugs: nodes that ignore the end of their lease, promotion of incomplete copies, and promotion of copies that had fallen behind. It found each of them, although not with every seed. In four later runs, half of the writes also used `WAIT`. It returned 1 for 27,488 of them, and no failover lost one of those.
 
 ## Protect the database
 
@@ -127,7 +129,6 @@ Requests fail in both cases. With the fill commands, the database keeps working,
 
 ## What I would do next
 
-- **Fewer lost writes:** wait for the copy before confirming a write, as an option for each write.
 - **Faster failover:** most of the 2 seconds is the lease. A shorter one means more false alarms on a busy machine.
 - **Tests on several machines.** Everything here ran on one, so real networks, clocks and disks are not tested.
 - **Changing the cluster while it runs.** The list of nodes is fixed at the start.

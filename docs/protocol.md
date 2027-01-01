@@ -14,6 +14,7 @@ Clients speak RESP2, the Redis protocol, and find nodes the way Redis Cluster cl
 | Cluster | `CLUSTER SLOTS`, `CLUSTER SHARDS`, `CLUSTER NODES`, `CLUSTER INFO`, `CLUSTER MYID`, `CLUSTER KEYSLOT` |
 | Connection | `PING`, `HELLO 2`, `CLIENT SETINFO`, `COMMAND`, `INFO`, and `INFO shards` for the shard map as this node knows it |
 | Fill | `FILL.GET`, `FILL.SET` |
+| Safer writes | `WAIT` |
 
 | Reply | When |
 |---|---|
@@ -45,6 +46,18 @@ A token lasts 10 seconds. Tokens are not replicated: a failover or a move cancel
 **Limit:** `--fill-limit` is the most tokens that a node issues in any second. Up to a tenth of them can come at once, and the rest are spread evenly, so the limit is exact, but a steady flow reaches only about 91% of it. It holds at the moment a node issues the tokens: network delays can push a few loads together. The cluster as a whole starts at most `limit x nodes` loads per second. If one node has most of the busy keys, the cluster allows less.
 
 **What clients must do:** the limit works only if clients never go to the database without a token, also when the cache does not answer. During a failover, some requests then fail. `examples/fill_cache.py` shows such a client. It retries, but each request earns only a tenth of a retry, so that a long outage does not cause a flood of them.
+
+### WAIT
+
+`WAIT replicas ms` waits until the replica has everything that this connection has written so far, or until the time is over. It replies with the number of replicas that have it: 1 or 0, because each shard has one replica. Send it on the same connection as the writes. The server answers nothing else on that connection in the meantime.
+
+- **1:** the writes survive a failover. They are still lost if no good copy is left and the shard restarts empty.
+- **0:** the time is over. The writes are in place, but a failover may lose them.
+- **An error:** one of the shards has moved since the write, so nobody knows if its copy had it. Write again.
+
+The replica counts only if the control group may promote it: the map says `ready`, and the primary still sends it changes. The primary must also hold a valid lease, because otherwise another node may have taken over already.
+
+A time of 0 means no limit in Redis. Here, no `WAIT` takes longer than 60 seconds.
 
 ## Control group
 

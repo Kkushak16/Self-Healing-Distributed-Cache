@@ -5,11 +5,12 @@
 //! Every run follows from its seed. To replay one: `SEED=123 cargo test --test simulation`.
 //!
 //! - After every step: no shard has two serving primaries (promise P1).
-//! - At every promotion: the new primary lacks only writes from the last 3 seconds (P2, P3).
+//! - At every promotion: the new primary lacks only writes from the last 3 seconds (P2, P3), and no
+//!   write for which a `WAIT` got the answer 1 (P7).
 //! - At the end: the cluster has recovered, its shards are spread evenly, and both copies of every
 //!   shard are equal (P4).
 
-use cache_core::cache::{Append, Cache, Have, Moment};
+use cache_core::cache::{Append, Cache, Have, Moment, Session};
 use cache_core::control::{Answer, Grant, Leader, Renew};
 use cache_core::latency::{Latency, PROBE_MS};
 use cache_core::map::{Nodes, ShardMap};
@@ -72,6 +73,8 @@ enum Step {
     Begin,
     Execute(Moment, Command, u64),
     Reply(Moment, u64, u64),
+    /// The client waits until a copy has the write, and asks a few times.
+    Wait(Box<Session>, u64, u64, u32),
     Probe,
     Ask(u64),
     /// A client has loaded a key and stores it. It also knows the newest write when it asked.
@@ -141,6 +144,8 @@ struct Write {
     version: u64,
     deleted: bool,
     replied: Option<u64>,
+    /// A `WAIT` confirmed that a copy has it.
+    copied: bool,
 }
 
 struct Sim {
@@ -166,6 +171,7 @@ struct Sim {
     resets: u64,
     replies: u64,
     fills: u64,
+    waits: u64,
 }
 
 fn key(k: u64) -> Vec<u8> {
@@ -221,6 +227,7 @@ impl Sim {
             resets: 0,
             replies: 0,
             fills: 0,
+            waits: 0,
         };
         (0..NODES).for_each(|node| sim.start(node));
         sim.push(5_000 * MS, Event::Fault);
@@ -446,7 +453,14 @@ impl Sim {
                 self.after(node, next, Step::Begin);
             }
             Step::Execute(moment, command, k) => {
-                if let Some(version) = self.execute(node, &moment, command, k) {
+                let mut session = Box::<Session>::default();
+                if let Some(version) = self.execute(node, &mut session, &moment, command, k) {
+                    if version % 4 == 0 {
+                        let wait: [&[u8]; 3] = [b"WAIT", b"1", b"0"];
+                        let cache = &self.hosts[node].cache;
+                        cache.execute_in(&mut session, &wait, &moment, &mut Vec::new());
+                        self.after(node, 0, Step::Wait(session, k, version, 40));
+                    }
                     let delay = self.rng.below(MS);
                     self.after(node, delay, Step::Reply(moment, k, version));
                 }
@@ -501,8 +515,22 @@ impl Sim {
                         version: self.version,
                         deleted: false,
                         replied: None,
+                        copied: false,
                     });
                     self.fills += 1;
+                }
+            }
+            Step::Wait(mut session, k, version, tries) => {
+                let cache = &self.hosts[node].cache;
+                let now = cache.begin(self.now / MS, mono);
+                let mut out = Vec::new();
+                if !cache.answer_wait(&mut session, &now, tries == 0, &mut out) {
+                    self.after(node, 20 * MS, Step::Wait(session, k, version, tries - 1));
+                } else if out == b":1\r\n" {
+                    let mut writes = self.history[k as usize].iter_mut();
+                    let write = writes.find(|write| write.version == version);
+                    write.expect("a lost write is called copied").copied = true;
+                    self.waits += 1;
                 }
             }
             Step::Reply(moment, k, version) => {
@@ -525,14 +553,23 @@ impl Sim {
     }
 
     /// Returns the version of a write that was carried out.
-    fn execute(&mut self, node: usize, at: &Moment, command: Command, k: u64) -> Option<u64> {
+    fn execute(
+        &mut self,
+        node: usize,
+        session: &mut Session,
+        at: &Moment,
+        command: Command,
+        k: u64,
+    ) -> Option<u64> {
         self.version += 1;
         let (key, value, mut out) = (key(k), self.version.to_string(), Vec::new());
         let cache = &self.hosts[node].cache;
         match command {
             Command::Get => cache.execute(&[b"GET", &key], at, &mut out),
-            Command::Set => cache.execute(&[b"SET", &key, value.as_bytes()], at, &mut out),
-            Command::Delete => cache.execute(&[b"DEL", &key], at, &mut out),
+            Command::Set => {
+                cache.execute_in(session, &[b"SET", &key, value.as_bytes()], at, &mut out);
+            }
+            Command::Delete => cache.execute_in(session, &[b"DEL", &key], at, &mut out),
         }
         if out.starts_with(b"-") || !self.is_current(node, k) {
             return Cache::still_valid(at, self.mono(node))
@@ -556,6 +593,7 @@ impl Sim {
             version: self.version,
             deleted,
             replied: None,
+            copied: false,
         });
         Some(self.version)
     }
@@ -773,8 +811,8 @@ impl Sim {
                 writes.clear();
                 continue;
             }
-            let old = |w: &&Write| w.replied.is_some_and(|at| at + MAX_LOSS < old_until);
-            if let Some(needed) = writes.iter().rfind(old) {
+            let old = |w: &Write| w.replied.is_some_and(|at| at + MAX_LOSS < old_until);
+            if let Some(needed) = writes.iter().rfind(|w| w.copied || old(w)) {
                 let kept = match found {
                     Some(version) => version >= needed.version,
                     None => writes
@@ -834,7 +872,7 @@ fn faults_never_break_a_promise() {
         None => 0..number("SEEDS").unwrap_or(32),
     };
     let next = AtomicU64::new(seeds.start);
-    let totals = [const { AtomicU64::new(0) }; 4];
+    let totals = [const { AtomicU64::new(0) }; 5];
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
     std::thread::scope(|scope| {
         for _ in 0..threads {
@@ -849,23 +887,26 @@ fn faults_never_break_a_promise() {
                     if std::panic::catch_unwind(run).is_err() {
                         panic!("failed with SEED={seed}");
                     }
-                    for (total, count) in
-                        totals
-                            .iter()
-                            .zip([sim.promotions, sim.resets, sim.replies, sim.fills])
-                    {
+                    let counts = [
+                        sim.promotions,
+                        sim.resets,
+                        sim.replies,
+                        sim.fills,
+                        sim.waits,
+                    ];
+                    for (total, count) in totals.iter().zip(counts) {
                         total.fetch_add(count, Ordering::Relaxed);
                     }
                 }
             });
         }
     });
-    let [promotions, resets, replies, fills] = totals.map(AtomicU64::into_inner);
+    let [promotions, resets, replies, fills, waits] = totals.map(AtomicU64::into_inner);
     println!(
-        "{promotions} promotions, {resets} empty starts, {replies} confirmed writes, {fills} fills"
+        "{promotions} promotions, {resets} empty starts, {replies} confirmed writes, {fills} fills, {waits} waits"
     );
     // Without failovers that carry data, the checks above would mean little.
-    assert!(promotions.min(fills) > seeds.end - seeds.start);
+    assert!(promotions.min(fills).min(waits) > seeds.end - seeds.start);
 }
 
 /// Without other faults, a slow node loses all its shards, no write is lost, and later it gets

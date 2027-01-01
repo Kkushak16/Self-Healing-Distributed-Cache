@@ -41,13 +41,14 @@ What the cache promises, which failures it is designed to survive, and what it d
 | P4 | When faults stop, both copies of a shard become identical, ignoring expired keys | Checksums of both copies of every shard at the end of each simulation; [real nodes](../scripts/failover_test.py) are killed one after the other |
 | P5 | Clients that load only with a token from the fill commands start at most `--fill-limit` database loads in any second for each node | Tests of the limit; [counted at a simulated database](../scripts/overload_test.py) while real nodes are killed |
 | P6 | A value loaded with a token is never stored if the key was written or deleted after the token was issued, unless a failover lost that write | Checked at every fill in the simulation |
+| P7 | A write for which `WAIT` returned 1 is not lost when its shard moves to its copy | Checked at every promotion in the simulation; random faults and [failovers](../scripts/failover_test.py) on real processes |
 
 P2 relies on the replica being less than 1 second behind when the last lease was requested, plus the 2-second lease. See [Protocol](protocol.md#replication).
 
 ## Not promised
 
-- **Durability.** Data lives only in memory. If both copies of a shard are lost, that shard starts empty.
-- **No lost writes.** A write is acknowledged before the replica has it. Losing a new key causes a miss. Losing an overwrite can bring back the older value until it expires or is written again. Losing a delete can bring back the deleted value in the same way.
+- **Durability.** Data lives only in memory. If a shard has no good copy left, it starts empty. That also loses writes for which `WAIT` returned 1.
+- **No lost writes.** A write is acknowledged before the replica has it, unless the client asks for more with [`WAIT`](protocol.md#wait). Losing a new key causes a miss. Losing an overwrite can bring back the older value until it expires or is written again. Losing a delete can bring back the deleted value in the same way.
 - **Linearizability across failover.** This follows from the point above.
 - **Availability without a control majority.** If two of the three control nodes are down, every primary stops serving within 2 seconds. The application must then use its database directly.
 - **Exact expiry.** Expiry uses the time of day, so after a failover it can be off by the difference between two nodes' clocks.

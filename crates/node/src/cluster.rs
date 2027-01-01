@@ -16,19 +16,28 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 const fn ms(ms: u64) -> Duration {
     Duration::from_millis(ms)
 }
 
-/// Wakes the tasks that send changes to replicas.
+/// Wakes the tasks that send changes to replicas, and the clients that wait for them.
 #[derive(Default)]
-pub struct Replicators(Vec<Notify>);
+pub struct Replicators {
+    nodes: Vec<Notify>,
+    confirmed: Notify,
+}
 
 impl Replicators {
     pub fn wake(&self) {
-        self.0.iter().for_each(Notify::notify_one);
+        self.nodes.iter().for_each(Notify::notify_one);
+    }
+
+    /// Ends when a replica confirms something after this was called.
+    pub fn confirmed(&self) -> Notified<'_> {
+        self.confirmed.notified()
     }
 }
 
@@ -67,9 +76,10 @@ pub async fn join(
         let (swim, latency) = (Arc::clone(&swim), Arc::clone(&latency));
         tokio::spawn(renew(Arc::clone(&cache), swim, latency, link));
     }
-    let replicators = Arc::new(Replicators(
-        (0..nodes.count()).map(|_| Notify::new()).collect(),
-    ));
+    let replicators = Arc::new(Replicators {
+        nodes: (0..nodes.count()).map(|_| Notify::new()).collect(),
+        confirmed: Notify::new(),
+    });
     for node in (0..nodes.count()).filter(|&node| node != me) {
         let link = Link::new(nodes.get(node));
         tokio::spawn(replicate(
@@ -178,7 +188,7 @@ async fn replicate(cache: Arc<Cache>, wake: Arc<Replicators>, node: usize, mut l
         let batch = cache.changes_for(node, &mut cursor);
         if batch.is_empty() {
             // The time limit also finds replicas that were assigned since.
-            let _ = timeout(ms(100), wake.0[node].notified()).await;
+            let _ = timeout(ms(100), wake.nodes[node].notified()).await;
             continue;
         }
         let sent = batch.len();
@@ -187,6 +197,7 @@ async fn replicate(cache: Arc<Cache>, wake: Arc<Replicators>, node: usize, mut l
             _ => Vec::new(),
         };
         confirmed.iter().for_each(|have| cache.confirmed(have));
+        wake.confirmed.notify_waiters();
         if confirmed.len() < sent {
             sleep(ms(50)).await;
         }

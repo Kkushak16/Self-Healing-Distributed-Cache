@@ -1,6 +1,6 @@
 //! Time per command without the network. Run: cargo run --release -p cache-node --example ops
 
-use cache_core::cache::Cache;
+use cache_core::cache::{Cache, Session};
 use cache_core::resp;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -57,9 +57,10 @@ fn main() {
     });
     let cache = cache(256 << 20);
     let now = cache.begin(0, 0);
+    let mut session = Session::default();
     let mut execute = |args: &[&[u8]]| {
         out.clear();
-        cache.execute(args, &now, &mut out);
+        cache.execute_in(&mut session, args, &now, &mut out);
         black_box(&out);
     };
     measure("GET, missing", &gets, &mut execute);
@@ -69,10 +70,12 @@ fn main() {
     let mut scan = Vec::new();
     let mut n = 0u64;
     let small = self::cache(80 << 20);
+    let mut writer = Session::default();
     measure("SET, 100 bytes, new key, evicts", &sets, |args| {
         n += 1;
         scan.clear();
-        small.execute(&[args[0], &n.to_be_bytes(), args[2]], &now, &mut scan);
+        let args = [args[0], &n.to_be_bytes(), args[2]];
+        small.execute_in(&mut writer, &args, &now, &mut scan);
     });
 
     let large = vec![b'x'; 1 << 20];

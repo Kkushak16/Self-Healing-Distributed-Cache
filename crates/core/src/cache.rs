@@ -171,6 +171,31 @@ impl Moment {
     }
 }
 
+/// What one connection has written, and the `WAIT` it may be in.
+#[derive(Clone)]
+pub struct Session {
+    /// For each shard, the epoch and the offset after the last write. Epoch 0 means no write.
+    writes: [(u32, u64); SHARDS as usize],
+    /// Set by a `WAIT`, which gets its reply from `answer_wait`.
+    pub wait: Option<Wait>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            writes: [(0, 0); SHARDS as usize],
+            wait: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, core::marker::Copy, PartialEq, Eq)]
+pub struct Wait {
+    replicas: i64,
+    /// How long the client wants to wait. 0 means without a limit.
+    pub ms: u64,
+}
+
 enum Failure {
     Message(&'static str),
     Moved { slot: u16, owner: usize },
@@ -183,6 +208,8 @@ impl From<&'static str> for Failure {
 }
 
 const MOVING: &str = "TRYAGAIN The slot is moving to another node";
+const UNCERTAIN: &str =
+    "ERR a shard moved after the write, so nobody knows if its copy had it. Write again";
 const DOWN: &str = "CLUSTERDOWN This node may not serve the slot now";
 
 impl Cache {
@@ -613,21 +640,83 @@ impl Cache {
         self.copies.iter().enumerate().map(bit).sum()
     }
 
-    /// Runs one command and appends exactly one reply to `out`. An empty command gets no reply.
+    /// Runs one command and appends exactly one reply to `out`. An empty command gets no reply, and
+    /// a `WAIT` does not wait.
     pub fn execute(&self, args: &[&[u8]], now: &Moment, out: &mut Vec<u8>) {
+        let mut session = Session::default();
+        self.execute_in(&mut session, args, now, out);
+        self.answer_wait(&mut session, now, true, out);
+    }
+
+    /// Like `execute`, for a connection that may send `WAIT`. That command gets no reply here but
+    /// sets `session.wait`. No other command may run until `answer_wait` has replied.
+    pub fn execute_in(
+        &self,
+        session: &mut Session,
+        args: &[&[u8]],
+        now: &Moment,
+        out: &mut Vec<u8>,
+    ) {
         let Some((name, args)) = args.split_first() else {
             return;
         };
-        match self.run(name, args, now, out) {
+        match self.run(session, name, args, now, out) {
             Ok(()) => {}
             Err(Failure::Message(message)) => resp::error(out, message),
             Err(Failure::Moved { slot, owner }) => self.nodes.write_moved(slot, owner, out),
         }
     }
 
+    /// Replies to the session's `WAIT` if enough copies have its writes, or if this is the last
+    /// chance. Returns whether the `WAIT` is over.
+    pub fn answer_wait(
+        &self,
+        session: &mut Session,
+        now: &Moment,
+        last: bool,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let Some(wait) = session.wait else {
+            return true;
+        };
+        match self.copied(session, now) {
+            Some(copied) if !last && i64::from(copied) < wait.replicas => return false,
+            Some(copied) => resp::integer(out, i64::from(copied)),
+            None => {
+                // Otherwise every later `WAIT` of this connection would fail too.
+                *session = Session::default();
+                resp::error(out, UNCERTAIN);
+            }
+        }
+        session.wait = None;
+        true
+    }
+
+    /// Whether a copy that may be promoted has everything this session wrote. `None` if one of the
+    /// shards has changed hands since, because its new primary may lack the write.
+    fn copied(&self, session: &Session, now: &Moment) -> Option<bool> {
+        let map = self.map();
+        let mut all = self.nodes.count() > 1 && now.leased();
+        for (shard, &(epoch, offset)) in session.writes.iter().enumerate() {
+            if epoch == 0 {
+                continue;
+            }
+            let copy = lock(&self.copies[shard]);
+            if copy.role != Role::Primary || copy.epoch != epoch {
+                return None;
+            }
+            let replica = map.shards[shard].replica;
+            all &= replica.is_some_and(|r| r.ready && r.since == copy.since)
+                && copy.link == Link::Synced
+                && copy.offset - copy.log.len() as u64 >= offset;
+        }
+        Some(all)
+    }
+
     /// Must not write to `out` before returning an error.
     fn run(
         &self,
+        session: &mut Session,
         name: &[u8],
         args: &[&[u8]],
         now: &Moment,
@@ -642,17 +731,21 @@ impl Cache {
         upper.make_ascii_uppercase();
 
         match (&*upper, args) {
-            (b"GET", [key]) => self.with(&[key], now, |shard| match shard.get(key, time) {
-                Some(value) => resp::bulk_pieces(out, value.len(), value),
-                None => resp::nil(out),
-            })?,
+            (b"GET", [key]) => {
+                self.with(&[key], now, None, |shard| match shard.get(key, time) {
+                    Some(value) => resp::bulk_pieces(out, value.len(), value),
+                    None => resp::nil(out),
+                })?
+            }
             (b"SET", [key, value, options @ ..]) => {
                 let expires_at = set_options(options, time)?;
-                self.with(&[key], now, |shard| shard.set(key, value, expires_at, time))?
-                    .map_err(|_| TOO_LARGE)?;
+                self.with(&[key], now, Some(session), |shard| {
+                    shard.set(key, value, expires_at, time)
+                })?
+                .map_err(|_| TOO_LARGE)?;
                 resp::simple(out, "OK");
             }
-            (b"FILL.GET", [key]) => self.with(&[key], now, |shard| {
+            (b"FILL.GET", [key]) => self.with(&[key], now, None, |shard| {
                 resp::array(out, 2);
                 if let Some(value) = shard.get(key, time) {
                     resp::bulk(out, b"HIT");
@@ -674,7 +767,7 @@ impl Cache {
             (b"FILL.SET", [key, token, value, options @ ..]) => {
                 let expires_at = set_options(options, time)?;
                 let token = u64::try_from(number(token)?).map_err(|_| NOT_INTEGER)?;
-                let stored = self.with(&[key], now, |shard| {
+                let stored = self.with(&[key], now, Some(session), |shard| {
                     let valid = shard.may_fill(key, token, now.mono);
                     valid.then(|| shard.set(key, value, expires_at, time))
                 })?;
@@ -685,33 +778,40 @@ impl Cache {
                 }
             }
             (b"DEL", keys @ [_, ..]) => {
-                let deleted = self.with(keys, now, |shard| {
+                let deleted = self.with(keys, now, Some(session), |shard| {
                     keys.iter().filter(|key| shard.delete(key, time)).count()
                 })?;
                 resp::integer(out, deleted as i64);
             }
             (b"EXISTS", keys @ [_, ..]) => {
-                let found = self.with(keys, now, |shard| {
+                let found = self.with(keys, now, None, |shard| {
                     let exists = |key: &&&[u8]| shard.expires_at(key, time).is_some();
                     keys.iter().filter(exists).count()
                 })?;
                 resp::integer(out, found as i64);
             }
             (b"TTL" | b"PTTL", [key]) => {
-                let left = match self.with(&[key], now, |shard| shard.expires_at(key, time))? {
-                    None => -2,
-                    Some(NEVER) => -1,
-                    Some(at) if &*upper == b"PTTL" => (at - time) as i64,
-                    Some(at) => ((at - time + 500) / 1000) as i64,
-                };
+                let left =
+                    match self.with(&[key], now, None, |shard| shard.expires_at(key, time))? {
+                        None => -2,
+                        Some(NEVER) => -1,
+                        Some(at) if &*upper == b"PTTL" => (at - time) as i64,
+                        Some(at) => ((at - time + 500) / 1000) as i64,
+                    };
                 resp::integer(out, left);
             }
             (b"EXPIRE" | b"PEXPIRE", [key, amount]) => {
                 let unit = if &*upper == b"EXPIRE" { 1000 } else { 1 };
                 let expires_at = deadline(number(amount)?, unit, time)?;
-                let existed =
-                    self.with(&[key], now, |shard| shard.set_expiry(key, expires_at, time))?;
+                let existed = self.with(&[key], now, Some(session), |shard| {
+                    shard.set_expiry(key, expires_at, time)
+                })?;
                 resp::integer(out, i64::from(existed));
+            }
+            (b"WAIT", [replicas, ms]) => {
+                let replicas = number(replicas)?;
+                let ms = u64::try_from(number(ms)?).map_err(|_| "ERR timeout is negative")?;
+                session.wait = Some(Wait { replicas, ms });
             }
             (b"CLUSTER", [sub, key]) if sub.eq_ignore_ascii_case(b"KEYSLOT") => {
                 resp::integer(out, i64::from(slot_of(key)));
@@ -762,7 +862,7 @@ impl Cache {
             (b"INFO", _) => resp::bulk(out, self.info().as_bytes()),
             (
                 b"FILL.GET" | b"FILL.SET" | b"GET" | b"SET" | b"DEL" | b"EXISTS" | b"TTL" | b"PTTL"
-                | b"EXPIRE" | b"PEXPIRE" | b"PING" | b"CLIENT" | b"CLUSTER",
+                | b"EXPIRE" | b"PEXPIRE" | b"PING" | b"WAIT" | b"CLIENT" | b"CLUSTER",
                 _,
             ) => return Err(WRONG_ARGS.into()),
             _ => return Err("ERR unknown command".into()),
@@ -770,11 +870,13 @@ impl Cache {
         Ok(())
     }
 
-    /// Runs `action` on the shard that holds all of `keys`, if this node may serve it.
+    /// Runs `action` on the shard that holds all of `keys`, if this node may serve it. A command
+    /// that writes passes its session.
     fn with<T>(
         &self,
         keys: &[&[u8]],
         now: &Moment,
+        writer: Option<&mut Session>,
         action: impl FnOnce(&mut Shard) -> T,
     ) -> Result<T, Failure> {
         if keys.iter().any(|key| key.len() > MAX_KEY) {
@@ -803,6 +905,9 @@ impl Cache {
         let result = action(data);
         if data.journal.as_ref().is_some_and(|j| !j.is_empty()) {
             self.log_changes(copy, now.mono);
+        }
+        if let Some(session) = writer {
+            session.writes[shard] = (copy.epoch, copy.offset);
         }
         Ok(result)
     }
@@ -1067,6 +1172,8 @@ mod tests {
             (0, "SET {t}1 x", "+OK\r\n"),
             (0, "SET {t}2 x", "+OK\r\n"),
             (0, "DEL {t}1 {t}2 {t}3", ":2\r\n"),
+            (0, "WAIT 0 0", ":0\r\n"),
+            (0, "WAIT 1 0", ":0\r\n"),
             (0, "CLUSTER KEYSLOT somekey", ":11058\r\n"),
             (0, "CLIENT SETINFO LIB-NAME x", "+OK\r\n"),
             (0, "COMMAND DOCS", "*0\r\n"),
@@ -1101,6 +1208,9 @@ mod tests {
             ("FILL.SET a 1", "-ERR wrong number"),
             ("FILL.SET a x 1", "-ERR value is not an integer"),
             ("FILL.SET a 1 1 EX", "-ERR syntax"),
+            ("WAIT 1", "-ERR wrong number"),
+            ("WAIT x 1", "-ERR value is not an integer"),
+            ("WAIT 1 -1", "-ERR timeout is negative"),
             ("HELLO 3", "-NOPROTO"),
             ("CLUSTER RESET", "-ERR unknown subcommand"),
             (&long_key, "-ERR key is longer"),
@@ -1109,6 +1219,58 @@ mod tests {
             assert!(reply.starts_with(start), "{command}: {reply}");
             assert_eq!(reply.matches("\r\n").count(), 1, "{command}: {reply}");
         }
+    }
+
+    #[test]
+    fn a_wait_ends_when_a_copy_that_may_be_promoted_has_the_write() {
+        let (nodes, mut map) = cluster(3);
+        let key = (0..).map(|n| n.to_string().into_bytes());
+        let key = &*key.into_iter().find(|k| shard_of(slot_of(k)) == 0).unwrap();
+        let mut session = Session::default();
+        let now = nodes[0].begin(0, 0);
+        let set = |session: &mut Session| {
+            let mut out = Vec::new();
+            nodes[0].execute_in(session, &[b"SET", key, b"1"], &now, &mut out);
+            nodes[0].execute_in(session, &[b"WAIT", b"1", b"0"], &now, &mut out);
+            assert_eq!(out, b"+OK\r\n", "no reply to WAIT yet");
+        };
+        let answer = |session: &mut Session, now: &Moment| {
+            let mut out = Vec::new();
+            let over = nodes[0].answer_wait(session, now, false, &mut out);
+            assert_eq!(over, !out.is_empty());
+            String::from_utf8(out).unwrap()
+        };
+
+        set(&mut session);
+        assert_eq!(answer(&mut session, &now), "");
+        sync(&nodes);
+        // The copy is complete, but the control group would not promote it yet.
+        assert_eq!(answer(&mut session, &now), "");
+        map.version += 1;
+        map.shards[0].replica.as_mut().unwrap().ready = true;
+        nodes.iter().for_each(|node| node.apply(&map));
+        // This node may not know that another one has taken over.
+        assert_eq!(answer(&mut session, &nodes[0].begin(0, 2_000)), "");
+        assert_eq!(answer(&mut session, &now), ":1\r\n");
+
+        set(&mut session);
+        assert_eq!(answer(&mut session, &now), "");
+        let mut out = Vec::new();
+        assert!(nodes[0].answer_wait(&mut session, &now, true, &mut out));
+        assert_eq!(out, b":0\r\n", "the time is over");
+
+        // Too much waits for the copy, so the primary gives it up. Nothing waits then.
+        set(&mut session);
+        for _ in 0..MIN_LOG / 4_000 {
+            nodes[0].execute(&[b"SET", key, &[0; 4_000]], &now, &mut Vec::new());
+        }
+        assert!(!nodes[0].has_changes());
+        assert_eq!(answer(&mut session, &now), "");
+
+        map.version += 1;
+        (map.shards[0].epoch, map.shards[0].born) = (2, 2);
+        nodes.iter().for_each(|node| node.apply(&map));
+        assert!(answer(&mut session, &now).starts_with("-ERR a shard moved"));
     }
 
     /// The token of a `LOAD` reply, or nothing for the other replies.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Kills and pauses nodes of real clusters and checks what clients see (pip install redis).
 Run `cargo build --release` first. Every scenario has its own cluster of 3 nodes."""
-import multiprocessing, os, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import multiprocessing, os, shutil, signal, socket, statistics, subprocess, sys, tempfile, threading, time
 
 import redis
 from redis.cluster import ClusterNode, RedisCluster
@@ -89,6 +89,34 @@ class Cluster:
         shutil.rmtree(self.data)
 
 
+class CarefulWriter(threading.Thread):
+    """Writes to one node and waits for the copy each time, until the node is gone."""
+
+    def __init__(self, cluster, node, shards):
+        super().__init__()
+        self.node, self.kept, self.times = cluster.direct[node], [], []
+        self.owned = [key for key in shards if self.owns(key)]
+        assert self.owned
+
+    def owns(self, key):
+        try:
+            return self.node.exists(key) is not None
+        except redis.exceptions.MovedError:
+            return False
+
+    def run(self):
+        for n in range(1_000_000):
+            # The braces keep the key in the shard of the name inside.
+            key = b"{%s}%d" % (self.owned[n % len(self.owned)], n)
+            start = time.monotonic()
+            try:
+                if self.node.pipeline(transaction=False).set(key, n).wait(1, 200).execute()[1] == 1:
+                    self.kept.append((key, n))
+                    self.times.append(time.monotonic() - start)
+            except redis.RedisError:
+                return
+
+
 def scenario(first, victim, how, results):
     cluster = Cluster(first)
     try:
@@ -103,6 +131,9 @@ def scenario(first, victim, how, results):
 
         # A connection from before the failure, as a client with an old map would have.
         old = socket.create_connection(("127.0.0.1", cluster.ports[victim]))
+        writer = CarefulWriter(cluster, victim, shards)
+        writer.start()
+        time.sleep(0.5)
         start = time.monotonic()
         cluster.processes[victim].send_signal(how)
         waiting = set(shards)
@@ -136,7 +167,13 @@ def scenario(first, victim, how, results):
         lost = sum(client.get(f"key:{n}") != b"%d" % n for n in range(KEYS))
         assert lost == 0, f"{lost} replicated keys were lost"
         assert all(client.get(key) == b"new" for key in shards)
-        results.put(f"{how.name} node {victim}: all shards took writes again after {outage:.1f} s")
+        writer.join()
+        lost = sum(client.get(key) != b"%d" % n for key, n in writer.kept)
+        assert writer.kept and lost == 0, f"{lost} of {len(writer.kept)} writes were lost after WAIT"
+        results.put(
+            f"{how.name} node {victim}: all shards took writes again after {outage:.1f} s, and "
+            f"{len(writer.kept)} writes with WAIT were kept (median {statistics.median(writer.times) * 1000:.2f} ms)"
+        )
     finally:
         cluster.stop()
 

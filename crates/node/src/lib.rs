@@ -6,18 +6,25 @@ mod peer;
 mod raft;
 
 use bytes::{Buf, BytesMut};
-use cache_core::{cache::Cache, resp};
+use cache_core::cache::{Cache, Session};
+use cache_core::resp;
 use cluster::Replicators;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
+use tokio::time::{Instant, timeout_at};
 
 const READ_SIZE: usize = 16 * 1024;
 /// Replies are sent once this much is waiting, so a client that does not read cannot make the
 /// server buffer without limit.
 const FLUSH_SIZE: usize = 64 * 1024;
+/// A `WAIT` ends after this time, even if the client asked for more. Nobody reads from the
+/// connection until then, so a client that left would keep its place for ever.
+const MAX_WAIT: Duration = Duration::from_secs(60);
+/// A `WAIT` also looks this often, because not every change of a shard wakes it.
+const LOOK_AGAIN: Duration = Duration::from_millis(20);
 
 /// Accepts clients until the task is dropped.
 pub async fn serve(
@@ -56,6 +63,7 @@ async fn client(mut stream: TcpStream, cache: &Cache, replicators: &Replicators)
     stream.set_nodelay(true)?;
     let mut input = BytesMut::new();
     let mut output = Vec::new();
+    let mut session = Session::default();
     loop {
         input.reserve(READ_SIZE);
         if stream.read_buf(&mut input).await? == 0 {
@@ -66,10 +74,10 @@ async fn client(mut stream: TcpStream, cache: &Cache, replicators: &Replicators)
         while more {
             let now = cache.begin(clock::wall(), clock::mono());
             let mut error = None;
-            while output.len() < FLUSH_SIZE {
+            while output.len() < FLUSH_SIZE && session.wait.is_none() {
                 match resp::parse(&input[used..]) {
                     Ok(Some(command)) => {
-                        cache.execute(&command.args, &now, &mut output);
+                        cache.execute_in(&mut session, &command.args, &now, &mut output);
                         used += command.used;
                     }
                     Ok(None) => {
@@ -97,6 +105,7 @@ async fn client(mut stream: TcpStream, cache: &Cache, replicators: &Replicators)
             }
             stream.write_all(&output).await?;
             output.clear();
+            wait(cache, replicators, &mut session, &mut output).await?;
         }
         input.advance(used);
         // Do not let an idle connection keep the memory of one large command.
@@ -104,5 +113,36 @@ async fn client(mut stream: TcpStream, cache: &Cache, replicators: &Replicators)
         if input.is_empty() && input.capacity() > FLUSH_SIZE {
             input = BytesMut::new();
         }
+    }
+}
+
+/// Finishes the session's `WAIT`, if it is in one. An error closes the connection.
+async fn wait(
+    cache: &Cache,
+    replicators: &Replicators,
+    session: &mut Session,
+    output: &mut Vec<u8>,
+) -> io::Result<()> {
+    let Some(wait) = session.wait else {
+        return Ok(());
+    };
+    let limit = match wait.ms {
+        0 => MAX_WAIT,
+        ms => MAX_WAIT.min(Duration::from_millis(ms)),
+    };
+    let end = Instant::now() + limit;
+    loop {
+        let mut confirmed = std::pin::pin!(replicators.confirmed());
+        // From here on, no confirmation is missed.
+        confirmed.as_mut().enable();
+        let now = cache.begin(clock::wall(), clock::mono());
+        let over = cache.answer_wait(session, &now, Instant::now() >= end, output);
+        if !Cache::still_valid(&now, clock::mono()) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if over {
+            return Ok(());
+        }
+        let _ = timeout_at(end.min(Instant::now() + LOOK_AGAIN), confirmed).await;
     }
 }

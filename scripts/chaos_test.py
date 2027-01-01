@@ -13,6 +13,7 @@ compared with the writes that were confirmed before it began, as in the simulati
 - A shard that moved to its copy may lack only writes from the last 3 seconds before its old primary
   stopped (promise P2).
 - Otherwise a read returns the newest confirmed write.
+- A write that a copy had, as `WAIT` said, is never lost in a move (promise P7).
 - A write that was lost never comes back. Two primaries at once would break this."""
 import collections, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
@@ -93,6 +94,19 @@ class Client(threading.Thread):
         self.rng, self.end = random.Random(number), end
         self.nodes, self.owner = connect(), {}
         self.log, self.refused, self.version = [], 0, 0
+        self.copied = set()  # (key, number) of the writes for which WAIT returned 1.
+
+    def write(self, node, key):
+        """Every other write waits for the copy."""
+        if self.version % 2:
+            return node.set(key, self.version)
+        pipe = node.pipeline(transaction=False).set(key, self.version).wait(1, 100)
+        stored, copies = pipe.execute(raise_on_error=False)
+        if isinstance(stored, Exception):
+            raise stored
+        if copies == 1:
+            self.copied.add((key, self.version))
+        return stored
 
     def call(self, key, kind, command, tries=1):
         shard = key_slot(key.encode()) // 256
@@ -124,7 +138,7 @@ class Client(threading.Thread):
             self.call(key, "read", lambda node: node.get(key))
             key = self.rng.choice(self.keys)
             self.version += 1
-            self.call(key, "ack", lambda node: node.set(key, self.version))
+            self.call(key, "ack", lambda node: self.write(node, key))
 
 
 def faults(cluster, rng, end, counts):
@@ -248,7 +262,7 @@ def healed(cluster, nodes):
     return good and maps.count(maps[0]) == NODES and not any(waiting) and max(work.values()) - min(work.values()) <= 1 and len(work) == NODES
 
 
-def judge(logs, epochs):
+def judge(logs, epochs, copied):
     """Returns one entry for each time a key lost its newest value: how many seconds before the old
     primary's last reply that was written, or None if the shard restarted empty. Fails if a loss breaks
     the contract."""
@@ -289,6 +303,8 @@ def judge(logs, epochs):
                     # Only the node that confirmed a write may have had no time to copy it.
                     if old == by and last - time_confirmed <= MAX_LOSS:
                         reasons.append(max(0.0, last - time_confirmed))
+                if (key, wanted) in copied:
+                    reasons = [reason for reason in reasons if reason is None]
                 assert reasons, f"read {number}, but node {by} confirmed {wanted} at {time_confirmed:.2f}: {where}"
                 lost[key, wanted] = end
                 loss = None if None in reasons else min(reasons)
@@ -327,7 +343,8 @@ def main():
                 assert client.call(key, "read", lambda node: node.get(key), 50), f"{key} cannot be read"
         observer.done.set()
         observer.join()
-        lost = judge([client.log for client in clients], observer.epochs)
+        copied = set().union(*(client.copied for client in clients))
+        lost = judge([client.log for client in clients], observer.epochs, copied)
     except BaseException:
         for n in range(NODES):
             print(f"--- node {n}\n{open(f'{cluster.data}/{n}.log').read()[-1500:]}", file=sys.stderr)
@@ -342,7 +359,7 @@ def main():
     empty = sum(epoch == born for epoch, born in changes) - 64
     ages = [age for age in lost if age is not None]
     print("faults:", ", ".join(f"{count} {kind}" for kind, count in sorted(counts.items())))
-    print(f"{done['read']} reads and {done['ack']} confirmed writes, {refused} requests failed or were sent elsewhere")
+    print(f"{done['read']} reads and {done['ack']} confirmed writes ({len(copied)} with a copy), {refused} requests failed or were sent elsewhere")
     print(f"{len(changes) - 64 - empty} times a shard moved to its copy, {empty} times it restarted empty")
     print(
         f"keys that lost their value: {len(ages)} in moves (the oldest was written {max(ages, default=0):.2f} s before the "
